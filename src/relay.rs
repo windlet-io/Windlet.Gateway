@@ -227,7 +227,11 @@ impl Gateway {
     async fn until_no_longer_the_nodes(self: Arc<Self>, key_hash: String, node: String) {
         loop {
             tokio::time::sleep(self.settings.key_bound).await;
-            match self.routes.node_of(self.platform.as_ref(), &key_hash).await {
+            match self
+                .routes
+                .node_of_what_is_open(self.platform.as_ref(), &key_hash)
+                .await
+            {
                 Ok(Some(answered)) if answered == node => {}
                 Ok(_) => return,
                 Err(_) => {}
@@ -385,7 +389,9 @@ impl Gateway {
                 still_since = Instant::now();
             }
             let refused = matches!(
-                self.routes.route(self.platform.as_ref(), &order, &key_hash).await,
+                self.routes
+                    .route_of_what_is_open(self.platform.as_ref(), &order, &key_hash)
+                    .await,
                 Ok(None)
             );
             let past = carried.bytes.load(Ordering::Relaxed) > self.settings.relay_bytes_per_order;
@@ -649,6 +655,35 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for CountedIo<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn already_cut_lease() -> Arc<Lease> {
+        let streams = Arc::new(Semaphore::new(1));
+        let lease = Lease {
+            carried: Arc::new(Carried {
+                bytes: AtomicU64::new(0),
+                streams: streams.clone(),
+                last: Mutex::new(Instant::now()),
+            }),
+            limit: 1,
+            moved: Arc::new(AtomicU64::new(0)),
+            cut: CancellationToken::new(),
+            _stream: streams.acquire_owned().await.unwrap(),
+        };
+        lease.cut.cancel();
+        Arc::new(lease)
+    }
+
+    #[tokio::test]
+    async fn a_cut_after_a_body_has_ended_leaves_it_ended() {
+        let mut body = Counted::new(Full::new(Bytes::new()), already_cut_lease().await);
+        assert!(body.frame().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_cut_with_more_to_read_ends_the_body_in_error() {
+        let mut body = Counted::new(Full::new(Bytes::from_static(b"more")), already_cut_lease().await);
+        assert!(body.frame().await.unwrap().is_err());
+    }
 
     #[test]
     fn a_key_is_read_from_either_header() {

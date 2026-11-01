@@ -59,7 +59,7 @@ order can run.
 
 ## Settings
 
-Settings come from the environment. It refuses to start without the ones it cannot guess, or on a bound of 0, by name.
+Settings come from the environment. It refuses to start without the ones it cannot guess, or on a bound of 0 or past what it can count, by name.
 
 | Setting | Default | What it does |
 |---|---|---|
@@ -71,7 +71,7 @@ Settings come from the environment. It refuses to start without the ones it cann
 | `WINDLET_GATEWAY_RELAY_GIB` | `100` | How much one order may carry, both directions counted |
 | `WINDLET_GATEWAY_HEADER_S` | `30` | How long a connection may take to send a request's head |
 | `WINDLET_GATEWAY_ANSWER_S` | `300` | How long a job may take to begin to answer, from the whole request having reached it |
-| `WINDLET_GATEWAY_IDLE_S` | `3600` | How long an open answer or upgrade may move nothing before it is cut |
+| `WINDLET_GATEWAY_IDLE_S` | `3600` | How long an open answer or upgrade may move nothing before it is cut. Never shorter than `WINDLET_GATEWAY_ANSWER_S` |
 | `WINDLET_GATEWAY_CONNECTIONS` | `10000` | Connections open at once, tunnels and upgrades included. Past it, the next waits to be accepted and an upgrade is refused |
 | `WINDLET_GATEWAY_STREAMS_PER_ORDER` | `256` | Requests one order may carry at once, so one order cannot fill its node's tunnel |
 | `WINDLET_GATEWAY_PLATFORM_ASKS` | `64` | Questions waiting on the platform at once, this many for keys already known and this many for the rest, so a flood of made-up keys does not reach the API |

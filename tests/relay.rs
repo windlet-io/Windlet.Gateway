@@ -27,6 +27,7 @@ const NODE_KEY: &str = "node-key";
 struct FakePlatform {
     down: Mutex<bool>,
     slow: Mutex<Option<Duration>>,
+    strangers_wait: Mutex<Option<Duration>>,
     revoked: Mutex<HashSet<String>>,
     asked: Mutex<Vec<String>>,
 }
@@ -35,6 +36,10 @@ struct FakePlatform {
 impl Platform for FakePlatform {
     async fn route(&self, order: &str, key_hash: &str) -> Result<Option<Route>, Unanswered> {
         self.asked.lock().unwrap().push(key_hash.to_string());
+        let strangers_wait = *self.strangers_wait.lock().unwrap();
+        if let Some(wait) = strangers_wait.filter(|_| key_hash != hash_of(RENTER_KEY)) {
+            tokio::time::sleep(wait).await;
+        }
         let slow = *self.slow.lock().unwrap();
         if let Some(slow) = slow {
             tokio::time::sleep(slow).await;
@@ -828,27 +833,35 @@ async fn a_flood_of_strangers_does_not_stop_a_caller_already_known() {
 }
 
 #[tokio::test]
-async fn a_flood_of_strangers_cannot_keep_a_revoked_keys_stream_open() {
+async fn strangers_holding_every_question_cannot_keep_any_stream_of_a_revoked_key_open() {
     let rig = Rig::with(Duration::from_millis(100), PLENTY, |s| s.platform_asks = 1).await;
     rig.node_holding_a_tunnel(job().await).await;
-    let answer = rig
-        .to_order("/endless")
-        .header("X-Api-Key", RENTER_KEY)
+    let mut streams = Vec::new();
+    for _ in 0..3 {
+        streams.push(
+            rig.to_order("/endless")
+                .header("X-Api-Key", RENTER_KEY)
+                .send()
+                .await
+                .unwrap(),
+        );
+        tokio::time::sleep(Duration::from_millis(17)).await;
+    }
+    *rig.platform.strangers_wait.lock().unwrap() = Some(Duration::from_secs(60));
+    let stranger = tokio::spawn(rig.to_order("/headers").header("X-Api-Key", OTHER_KEY).send());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let another = rig
+        .to_order("/headers")
+        .header("X-Api-Key", OTHER_KEY)
         .send()
         .await
         .unwrap();
-    *rig.platform.slow.lock().unwrap() = Some(Duration::from_millis(50));
-    let flood = {
-        let strangers = rig.to_order("/headers").header("X-Api-Key", OTHER_KEY);
-        tokio::spawn(async move {
-            loop {
-                let _ = strangers.try_clone().unwrap().send().await;
-            }
-        })
-    };
+    assert_eq!(another.status(), 503, "the strangers' questions should be held");
     rig.platform.revoked.lock().unwrap().insert(hash_of(RENTER_KEY));
-    read_answer_until_cut(answer, Duration::from_secs(5)).await;
-    flood.abort();
+    for stream in streams {
+        read_answer_until_cut(stream, Duration::from_secs(5)).await;
+    }
+    stranger.abort();
 }
 
 #[tokio::test]

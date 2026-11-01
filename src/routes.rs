@@ -11,6 +11,11 @@ use crate::platform::{Platform, Route, Unanswered};
 const MOST_REMEMBERED: usize = 10_000;
 const KNOWN_WAIT: Duration = Duration::from_secs(10);
 
+enum Lane {
+    ByMemory,
+    Known,
+}
+
 enum Recalled<V> {
     Fresh(V),
     Stale,
@@ -81,24 +86,56 @@ impl Routes {
         key_hash: &str,
     ) -> Result<Option<Route>, Unanswered> {
         let asked = (order.to_string(), key_hash.to_string());
-        self.ask(&self.routes, asked, platform.route(order, key_hash)).await
+        self.ask(&self.routes, asked, Lane::ByMemory, platform.route(order, key_hash))
+            .await
+    }
+
+    pub async fn route_of_what_is_open(
+        &self,
+        platform: &dyn Platform,
+        order: &str,
+        key_hash: &str,
+    ) -> Result<Option<Route>, Unanswered> {
+        let asked = (order.to_string(), key_hash.to_string());
+        self.ask(&self.routes, asked, Lane::Known, platform.route(order, key_hash))
+            .await
     }
 
     pub async fn node_of(&self, platform: &dyn Platform, key_hash: &str) -> Result<Option<String>, Unanswered> {
-        self.ask(&self.nodes, key_hash.to_string(), platform.node_of(key_hash))
-            .await
+        self.ask(
+            &self.nodes,
+            key_hash.to_string(),
+            Lane::ByMemory,
+            platform.node_of(key_hash),
+        )
+        .await
+    }
+
+    pub async fn node_of_what_is_open(
+        &self,
+        platform: &dyn Platform,
+        key_hash: &str,
+    ) -> Result<Option<String>, Unanswered> {
+        self.ask(
+            &self.nodes,
+            key_hash.to_string(),
+            Lane::Known,
+            platform.node_of(key_hash),
+        )
+        .await
     }
 
     async fn ask<K: Eq + Hash, V: Clone>(
         &self,
         remembered: &Remembered<K, V>,
         asked: K,
+        lane: Lane,
         question: impl Future<Output = Result<Option<V>, Unanswered>>,
     ) -> Result<Option<V>, Unanswered> {
-        let _ask = match remembered.recall(&asked) {
-            Recalled::Fresh(answer) => return Ok(Some(answer)),
-            Recalled::Unknown => self.strangers.try_acquire().map_err(|_| Unanswered)?,
-            Recalled::Stale => {
+        let _ask = match (remembered.recall(&asked), lane) {
+            (Recalled::Fresh(answer), _) => return Ok(Some(answer)),
+            (Recalled::Unknown, Lane::ByMemory) => self.strangers.try_acquire().map_err(|_| Unanswered)?,
+            (Recalled::Unknown | Recalled::Stale, _) => {
                 let turn = tokio::time::timeout(KNOWN_WAIT, self.known.acquire())
                     .await
                     .map_err(|_| Unanswered)?

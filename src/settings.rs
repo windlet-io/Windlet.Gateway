@@ -12,6 +12,8 @@ const DEFAULT_IDLE_S: u64 = 3600;
 const DEFAULT_CONNECTIONS: u64 = 10_000;
 const DEFAULT_STREAMS_PER_ORDER: u64 = 256;
 const DEFAULT_PLATFORM_ASKS: u64 = 64;
+const MOST_SECONDS: u64 = 365 * 24 * 3600;
+const FEWEST_CONNECTIONS: usize = 2;
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -40,18 +42,32 @@ impl Settings {
         let platform_url = get("WINDLET_URL")
             .filter(|u| !u.is_empty())
             .ok_or("WINDLET_URL is not set: name the platform's API, as https://windlet.io")?;
+        let answer_bound = seconds(&get, "WINDLET_GATEWAY_ANSWER_S", DEFAULT_ANSWER_S)?;
+        let idle_bound = seconds(&get, "WINDLET_GATEWAY_IDLE_S", DEFAULT_IDLE_S)?;
+        if idle_bound < answer_bound {
+            return Err(
+                "WINDLET_GATEWAY_IDLE_S is shorter than WINDLET_GATEWAY_ANSWER_S: a job could not take the time it is allowed"
+                    .to_string(),
+            );
+        }
+        let connections = places(&get, "WINDLET_GATEWAY_CONNECTIONS", DEFAULT_CONNECTIONS)?;
+        if connections < FEWEST_CONNECTIONS {
+            return Err(format!(
+                "WINDLET_GATEWAY_CONNECTIONS={connections} leaves a tunnel no place: an upgrade holds two as it opens"
+            ));
+        }
         Ok(Self {
             listen,
             domain,
             platform_url: platform_url.trim_end_matches('/').to_string(),
-            key_bound: Duration::from_secs(number(&get, "WINDLET_GATEWAY_KEY_BOUND_S", DEFAULT_KEY_BOUND_S)?),
+            key_bound: seconds(&get, "WINDLET_GATEWAY_KEY_BOUND_S", DEFAULT_KEY_BOUND_S)?,
             relay_bytes_per_order: number(&get, "WINDLET_GATEWAY_RELAY_GIB", DEFAULT_RELAY_GIB)?
                 .checked_mul(1 << 30)
                 .ok_or("WINDLET_GATEWAY_RELAY_GIB is too large to count in bytes")?,
-            header_bound: Duration::from_secs(number(&get, "WINDLET_GATEWAY_HEADER_S", DEFAULT_HEADER_S)?),
-            answer_bound: Duration::from_secs(number(&get, "WINDLET_GATEWAY_ANSWER_S", DEFAULT_ANSWER_S)?),
-            idle_bound: Duration::from_secs(number(&get, "WINDLET_GATEWAY_IDLE_S", DEFAULT_IDLE_S)?),
-            connections: places(&get, "WINDLET_GATEWAY_CONNECTIONS", DEFAULT_CONNECTIONS)?,
+            header_bound: seconds(&get, "WINDLET_GATEWAY_HEADER_S", DEFAULT_HEADER_S)?,
+            answer_bound,
+            idle_bound,
+            connections,
             streams_per_order: places(&get, "WINDLET_GATEWAY_STREAMS_PER_ORDER", DEFAULT_STREAMS_PER_ORDER)?,
             platform_asks: places(&get, "WINDLET_GATEWAY_PLATFORM_ASKS", DEFAULT_PLATFORM_ASKS)?,
         })
@@ -66,6 +82,14 @@ fn number(get: &impl Fn(&str) -> Option<String>, name: &str, default: u64) -> Re
             Ok(n) => Ok(n),
         },
     }
+}
+
+fn seconds(get: &impl Fn(&str) -> Option<String>, name: &str, default: u64) -> Result<Duration, String> {
+    let seconds = number(get, name, default)?;
+    if seconds > MOST_SECONDS {
+        return Err(format!("{name}={seconds} is longer than a year"));
+    }
+    Ok(Duration::from_secs(seconds))
 }
 
 fn places(get: &impl Fn(&str) -> Option<String>, name: &str, default: u64) -> Result<usize, String> {
@@ -127,11 +151,28 @@ mod tests {
             let refused = Settings::from_env(with(&wrong)).unwrap_err();
             assert!(refused.contains(name), "{refused}");
         }
-        for name in &names[5..] {
+        for name in names {
             let mut wrong = NEEDED.to_vec();
             wrong.push((name, "18446744073709551615"));
             let refused = Settings::from_env(with(&wrong)).unwrap_err();
             assert!(refused.contains(name), "{refused}");
         }
+    }
+
+    #[test]
+    fn an_idle_bound_shorter_than_a_jobs_first_answer_is_refused() {
+        let mut wrong = NEEDED.to_vec();
+        wrong.push(("WINDLET_GATEWAY_ANSWER_S", "300"));
+        wrong.push(("WINDLET_GATEWAY_IDLE_S", "60"));
+        let refused = Settings::from_env(with(&wrong)).unwrap_err();
+        assert!(refused.contains("WINDLET_GATEWAY_IDLE_S"), "{refused}");
+    }
+
+    #[test]
+    fn one_connection_is_refused_since_a_tunnel_could_never_open() {
+        let mut wrong = NEEDED.to_vec();
+        wrong.push(("WINDLET_GATEWAY_CONNECTIONS", "1"));
+        let refused = Settings::from_env(with(&wrong)).unwrap_err();
+        assert!(refused.contains("WINDLET_GATEWAY_CONNECTIONS"), "{refused}");
     }
 }
