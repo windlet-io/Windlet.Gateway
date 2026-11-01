@@ -4,9 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
-  build:
+  gate:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -15,3 +16,47 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
       - run: scripts/gate.sh all
+
+  image:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GHCR_PAT }}
+      - name: Build and push the image
+        run: |
+          REPO_OWNER_LC=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          IMAGE=ghcr.io/${REPO_OWNER_LC}/windlet-gateway:${{ github.sha }}
+          docker build -t $IMAGE .
+          docker push $IMAGE
+
+  update-iac:
+    needs: [gate, image]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ secrets.IAC_REPO }}
+          token: ${{ secrets.IAC_PAT }}
+          ref: ${{ secrets.IAC_BRANCH }}
+      - name: Update the image in deployment.yaml
+        run: |
+          REPO_OWNER_LC=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          FILE=upcloud/windlet/gateway/base/deployment.yaml
+          sed -i 's|^\([[:space:]]*\)image:.*|\1image: ghcr.io/'"$REPO_OWNER_LC"'/windlet-gateway:'"${{ github.sha }}"'|' $FILE
+          grep 'image:' $FILE
+      - uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.IAC_PAT }}
+          commit-message: "Update Windlet gateway image to ${{ github.sha }}"
+          branch: update-windlet-gateway-image-${{ github.sha }}
+          base: ${{ secrets.IAC_BRANCH }}
+          title: "Update Windlet gateway image to ${{ github.sha }}"
+          body: "Automated update of the Windlet gateway image tag to ${{ github.sha }}"
+          committer: github-actions[bot] <github-actions[bot]@users.noreply.github.com>
+          author: github-actions[bot] <github-actions[bot]@users.noreply.github.com>
+          signoff: true

@@ -4,8 +4,8 @@ The gateway carries a renter's requests to the port of their running job, down a
 open. No port opens on a machine, it works behind NAT, and a renter never learns a machine's address. It is what makes a
 job on Windlet reachable while it runs (behavioralstate/spec#211).
 
-It is not deployed. The API does not serve its two queries yet and the node does not open a tunnel yet, which is that
-issue's next slice.
+It runs on the cluster, and nothing reaches it yet. The API does not serve its two queries yet, the node does not open a
+tunnel yet, and `run.synion.io` has no DNS or certificate yet, which is that issue's next slice.
 
 How Windlet is built and shipped is [`Windlet.Api/SDLC.md`](https://github.com/Amarcode-Studios/Windlet.Api/blob/main/SDLC.md).
 What kind of component this is, and what it may do, is
@@ -59,7 +59,7 @@ order can run.
 
 ## Settings
 
-Settings come from the environment. It refuses to start without the ones it cannot guess, or on a bound of 0 or past what it can count, by name.
+Settings come from the environment. It refuses to start without the ones it cannot guess, or on a bound of 0, a time longer than a year or a count too large to hold, by name.
 
 | Setting | Default | What it does |
 |---|---|---|
@@ -72,7 +72,7 @@ Settings come from the environment. It refuses to start without the ones it cann
 | `WINDLET_GATEWAY_HEADER_S` | `30` | How long a connection may take to send a request's head |
 | `WINDLET_GATEWAY_ANSWER_S` | `300` | How long a job may take to begin to answer, from the whole request having reached it |
 | `WINDLET_GATEWAY_IDLE_S` | `3600` | How long an open answer or upgrade may move nothing before it is cut. Never shorter than `WINDLET_GATEWAY_ANSWER_S` |
-| `WINDLET_GATEWAY_CONNECTIONS` | `10000` | Connections open at once, tunnels and upgrades included. Past it, the next waits to be accepted and an upgrade is refused |
+| `WINDLET_GATEWAY_CONNECTIONS` | `10000` | Connections open at once, tunnels and upgrades included, at least 2. Past it, the next waits to be accepted and an upgrade is refused |
 | `WINDLET_GATEWAY_STREAMS_PER_ORDER` | `256` | Requests one order may carry at once, so one order cannot fill its node's tunnel |
 | `WINDLET_GATEWAY_PLATFORM_ASKS` | `64` | Questions waiting on the platform at once, this many for keys already known and this many for the rest, so a flood of made-up keys does not reach the API |
 
@@ -83,3 +83,10 @@ scripts/gate.sh
 ```
 
 The tests run on a fake of the platform and a fake node and job on loopback, never on a running API or a machine.
+
+## How it ships
+
+A push to `main` runs the gate, builds `ghcr.io/amarcode-studios/windlet-gateway:<sha>` from the [`Dockerfile`](Dockerfile), and
+opens the DotQuant.Iac pull request that moves `upcloud/windlet/gateway/base/deployment.yaml` to it.
+`Windlet.Api/testbed/deploy-prod.sh gateway` merges that and waits for the rollout. One replica, since a node's tunnel is held in
+the memory of the gateway it reached.
