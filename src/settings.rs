@@ -1,0 +1,81 @@
+use std::net::SocketAddr;
+use std::time::Duration;
+
+const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
+const DEFAULT_KEY_BOUND_S: u64 = 30;
+const DEFAULT_RELAY_GIB: u64 = 100;
+
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub listen: SocketAddr,
+    pub domain: String,
+    pub platform_url: String,
+    pub key_bound: Duration,
+    pub relay_bytes_per_order: u64,
+}
+
+impl Settings {
+    pub fn from_env(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let listen = get("WINDLET_GATEWAY_LISTEN").unwrap_or_else(|| DEFAULT_LISTEN.to_string());
+        let listen = listen.parse().map_err(|_| {
+            format!("WINDLET_GATEWAY_LISTEN={listen:?} is not an address and port: write it as 0.0.0.0:8080")
+        })?;
+        let domain = get("WINDLET_GATEWAY_DOMAIN")
+            .filter(|d| !d.is_empty())
+            .ok_or("WINDLET_GATEWAY_DOMAIN is not set: name the domain orders are addressed under, as run.synion.io")?;
+        let platform_url = get("WINDLET_URL")
+            .filter(|u| !u.is_empty())
+            .ok_or("WINDLET_URL is not set: name the platform's API, as https://windlet.io")?;
+        Ok(Self {
+            listen,
+            domain,
+            platform_url: platform_url.trim_end_matches('/').to_string(),
+            key_bound: Duration::from_secs(number(&get, "WINDLET_GATEWAY_KEY_BOUND_S", DEFAULT_KEY_BOUND_S)?),
+            relay_bytes_per_order: number(&get, "WINDLET_GATEWAY_RELAY_GIB", DEFAULT_RELAY_GIB)?
+                .checked_mul(1 << 30)
+                .ok_or("WINDLET_GATEWAY_RELAY_GIB is too large to count in bytes")?,
+        })
+    }
+}
+
+fn number(get: &impl Fn(&str) -> Option<String>, name: &str, default: u64) -> Result<u64, String> {
+    match get(name) {
+        None => Ok(default),
+        Some(v) => v.parse().map_err(|_| format!("{name}={v:?} is not a whole number")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        |name| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
+    }
+
+    const NEEDED: [(&str, &str); 2] = [
+        ("WINDLET_GATEWAY_DOMAIN", "run.synion.io"),
+        ("WINDLET_URL", "https://windlet.io/"),
+    ];
+
+    #[test]
+    fn it_starts_on_the_two_it_cannot_guess_and_defaults_the_rest() {
+        let s = Settings::from_env(with(&NEEDED)).unwrap();
+        assert_eq!(s.listen.to_string(), DEFAULT_LISTEN);
+        assert_eq!(s.platform_url, "https://windlet.io");
+        assert_eq!(s.key_bound, Duration::from_secs(30));
+        assert_eq!(s.relay_bytes_per_order, 100 << 30);
+    }
+
+    #[test]
+    fn a_missing_or_wrong_setting_is_refused_by_its_name() {
+        let refused = Settings::from_env(with(&[("WINDLET_URL", "https://windlet.io")])).unwrap_err();
+        assert!(refused.contains("WINDLET_GATEWAY_DOMAIN"), "{refused}");
+        let refused = Settings::from_env(with(&[NEEDED[0]])).unwrap_err();
+        assert!(refused.contains("WINDLET_URL"), "{refused}");
+        let mut wrong = NEEDED.to_vec();
+        wrong.push(("WINDLET_GATEWAY_RELAY_GIB", "a lot"));
+        let refused = Settings::from_env(with(&wrong)).unwrap_err();
+        assert!(refused.contains("WINDLET_GATEWAY_RELAY_GIB"), "{refused}");
+    }
+}

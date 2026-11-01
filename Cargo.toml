@@ -1,0 +1,40 @@
+[package]
+name = "windlet-gateway"
+description = "The gateway of the Windlet network: one binary that carries a renter's requests to the port of their running job, down the outbound connection its node keeps open, so no port opens on a machine and no address of one is seen."
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/Amarcode-Studios/Windlet.Gateway"
+publish = false
+
+[lib]
+name = "windlet_gateway"
+path = "src/lib.rs"
+
+[[bin]]
+name = "windlet-gateway"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = "0.1"
+bytes = "1"
+futures = "0.3"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-yamux = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+axum = "0.8"
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+strip = true
