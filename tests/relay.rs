@@ -26,6 +26,7 @@ const NODE_KEY: &str = "node-key";
 #[derive(Default)]
 struct FakePlatform {
     down: Mutex<bool>,
+    slow: Mutex<Option<Duration>>,
     revoked: Mutex<HashSet<String>>,
     asked: Mutex<Vec<String>>,
 }
@@ -34,6 +35,10 @@ struct FakePlatform {
 impl Platform for FakePlatform {
     async fn route(&self, order: &str, key_hash: &str) -> Result<Option<Route>, Unanswered> {
         self.asked.lock().unwrap().push(key_hash.to_string());
+        let slow = *self.slow.lock().unwrap();
+        if let Some(slow) = slow {
+            tokio::time::sleep(slow).await;
+        }
         if *self.down.lock().unwrap() {
             return Err(Unanswered);
         }
@@ -45,7 +50,8 @@ impl Platform for FakePlatform {
     }
 
     async fn node_of(&self, key_hash: &str) -> Result<Option<String>, Unanswered> {
-        Ok((key_hash == hash_of(NODE_KEY)).then(|| NODE.to_string()))
+        let may = key_hash == hash_of(NODE_KEY) && !self.revoked.lock().unwrap().contains(key_hash);
+        Ok(may.then(|| NODE.to_string()))
     }
 }
 
@@ -58,16 +64,26 @@ struct Rig {
 
 impl Rig {
     async fn new(key_bound: Duration, relay_bytes_per_order: u64) -> Self {
+        Self::with(key_bound, relay_bytes_per_order, |_| {}).await
+    }
+
+    async fn with(key_bound: Duration, relay_bytes_per_order: u64, change: impl FnOnce(&mut Settings)) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let platform = Arc::new(FakePlatform::default());
-        let settings = Settings {
+        let mut settings = Settings {
             listen: address,
             domain: "run.test".to_string(),
             platform_url: "http://unused".to_string(),
             key_bound,
             relay_bytes_per_order,
+            header_bound: Duration::from_secs(30),
+            answer_bound: Duration::from_secs(30),
+            connections: 1000,
+            streams_per_order: 64,
+            platform_asks: 64,
         };
+        change(&mut settings);
         let gateway = Arc::new(Gateway::new(settings, platform.clone()));
         tokio::spawn(gateway.clone().serve(listener));
         Self {
@@ -126,11 +142,54 @@ async fn echo_headers(headers: HeaderMap) -> String {
     serde_json::to_string(&seen).unwrap()
 }
 
+async fn endless() -> Response {
+    let chunks = futures::stream::repeat_with(|| Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b'x'; 1024]))).then(
+        |chunk| async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            chunk
+        },
+    );
+    axum::body::Body::from_stream(chunks).into_response()
+}
+
+async fn never_answers() -> &'static str {
+    tokio::time::sleep(Duration::from_secs(600)).await;
+    "late"
+}
+
+async fn upgrade_without_being_asked() -> Response {
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(header::CONNECTION, "upgrade")
+        .header(header::UPGRADE, "echo")
+        .body(axum::body::Body::empty())
+        .unwrap()
+}
+
+async fn upgrade_endless(mut request: Request) -> Response {
+    let on = hyper::upgrade::on(&mut request);
+    tokio::spawn(async move {
+        let mut upgraded = hyper_util::rt::TokioIo::new(on.await.unwrap());
+        while upgraded.write_all(&[b'x'; 1024]).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(header::CONNECTION, "upgrade")
+        .header(header::UPGRADE, "echo")
+        .header(header::SET_COOKIE, "tossed=1; Domain=.synion.io")
+        .header("Clear-Site-Data", "\"cookies\"")
+        .body(axum::body::Body::empty())
+        .unwrap()
+}
+
 async fn cookies() -> Response {
     let mut response = "ok".into_response();
     let headers = response.headers_mut();
     headers.append(header::SET_COOKIE, "own=1; Path=/".parse().unwrap());
     headers.append(header::SET_COOKIE, "tossed=1; Domain=.synion.io".parse().unwrap());
+    headers.append("Clear-Site-Data", "\"cookies\"".parse().unwrap());
     response
 }
 
@@ -170,6 +229,10 @@ async fn job() -> SocketAddr {
         .route("/cookies", get(cookies))
         .route("/dribble", get(dribble))
         .route("/upgrade", get(upgrade_echo))
+        .route("/upgrade-endless", get(upgrade_endless))
+        .route("/upgrade-unasked", get(upgrade_without_being_asked))
+        .route("/endless", get(endless))
+        .route("/never", get(never_answers))
         .route("/big", get(|| async { "x".repeat(4096) }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -403,15 +466,68 @@ async fn a_tunnel_needs_a_nodes_key() {
     assert_eq!(answer.status(), 401);
 }
 
+async fn read_head(socket: &mut TcpStream) -> String {
+    let mut seen = Vec::new();
+    while !seen.ends_with(b"\r\n\r\n") {
+        let mut byte = [0u8; 1];
+        socket.read_exact(&mut byte).await.unwrap();
+        seen.push(byte[0]);
+    }
+    String::from_utf8_lossy(&seen).to_string()
+}
+
+async fn upgrade_to(rig: &Rig, path: &str) -> TcpStream {
+    let mut socket = TcpStream::connect(rig.address).await.unwrap();
+    socket
+        .write_all(
+            format!(
+                "GET {path} HTTP/1.1\r\nHost: {ORDER}.run.test\r\nX-Api-Key: {RENTER_KEY}\r\nConnection: upgrade\r\nUpgrade: echo\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    socket
+}
+
+async fn read_until_cut(socket: &mut TcpStream, within: Duration) -> u64 {
+    let mut read = 0u64;
+    let mut buffer = [0u8; 4096];
+    tokio::time::timeout(within, async {
+        loop {
+            match socket.read(&mut buffer).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => read += n as u64,
+            }
+        }
+    })
+    .await
+    .expect("the connection should have been cut");
+    read
+}
+
+async fn read_answer_until_cut(mut answer: reqwest::Response, within: Duration) -> u64 {
+    let mut read = 0u64;
+    tokio::time::timeout(within, async {
+        while let Ok(Some(chunk)) = answer.chunk().await {
+            read += chunk.len() as u64;
+        }
+    })
+    .await
+    .expect("the answer should have been cut");
+    read
+}
+
 #[tokio::test]
-async fn a_node_that_reconnects_replaces_its_tunnel() {
+async fn a_node_that_reconnects_replaces_its_tunnel_and_the_old_one_is_closed() {
     let rig = Rig::new(LONG, PLENTY).await;
     let address = job().await;
     let first = rig.node_holding_a_tunnel(address).await;
     rig.node_holding_a_tunnel(address).await;
-    first.abort();
-    let _ = first.await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("the old tunnel should have been closed")
+        .unwrap();
     let answer = rig
         .to_order("/headers")
         .header("X-Api-Key", RENTER_KEY)
@@ -419,6 +535,250 @@ async fn a_node_that_reconnects_replaces_its_tunnel() {
         .await
         .unwrap();
     assert_eq!(answer.status(), 200);
+}
+
+#[tokio::test]
+async fn a_tunnel_ends_once_its_nodes_key_is_revoked() {
+    let rig = Rig::new(Duration::from_millis(100), PLENTY).await;
+    let tunnel = rig.node_holding_a_tunnel(job().await).await;
+    rig.platform.revoked.lock().unwrap().insert(hash_of(NODE_KEY));
+    tokio::time::timeout(Duration::from_secs(5), tunnel)
+        .await
+        .expect("the tunnel should have ended")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn every_header_that_identifies_a_caller_stays_out_of_the_job() {
+    let rig = Rig::new(LONG, PLENTY).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let names = [
+        "x-forwarded-for",
+        "x-forwarded-host",
+        "x-forwarded-proto",
+        "x-forwarded-port",
+        "x-forwarded-server",
+        "x-forwarded-anything",
+        "forwarded",
+        "via",
+        "x-real-ip",
+        "x-client-ip",
+        "x-cluster-client-ip",
+        "x-original-forwarded-for",
+        "true-client-ip",
+        "cf-connecting-ip",
+    ];
+    let mut request = rig.to_order("/headers").header("X-Api-Key", RENTER_KEY);
+    for name in names {
+        request = request.header(name, "203.0.113.9");
+    }
+    let seen: HashMap<String, String> = request.send().await.unwrap().json().await.unwrap();
+    for name in names {
+        assert!(!seen.contains_key(name), "{name} reached the job");
+    }
+    assert!(!format!("{seen:?}").contains("203.0.113.9"));
+}
+
+#[tokio::test]
+async fn an_answer_cannot_clear_what_a_browser_holds_for_other_names() {
+    let rig = Rig::new(LONG, PLENTY).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let answer = rig
+        .to_order("/cookies")
+        .header("X-Api-Key", RENTER_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert!(answer.headers().get("clear-site-data").is_none());
+}
+
+#[tokio::test]
+async fn the_head_of_an_upgrade_is_cleaned_like_any_answer() {
+    let rig = Rig::new(LONG, PLENTY).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let mut socket = upgrade_to(&rig, "/upgrade-endless").await;
+    let head = read_head(&mut socket).await.to_ascii_lowercase();
+    assert!(head.starts_with("http/1.1 101"), "{head}");
+    assert!(head.contains("upgrade: echo"), "{head}");
+    assert!(!head.contains("set-cookie"), "{head}");
+    assert!(!head.contains("clear-site-data"), "{head}");
+}
+
+#[tokio::test]
+async fn a_job_that_upgrades_unasked_is_refused() {
+    let rig = Rig::new(LONG, PLENTY).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let answer = rig
+        .to_order("/upgrade-unasked")
+        .header("X-Api-Key", RENTER_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 502);
+}
+
+#[tokio::test]
+async fn an_endless_answer_is_cut_at_the_orders_traffic() {
+    let rig = Rig::new(LONG, 64 * 1024).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let answer = rig
+        .to_order("/endless")
+        .header("X-Api-Key", RENTER_KEY)
+        .send()
+        .await
+        .unwrap();
+    let read = read_answer_until_cut(answer, Duration::from_secs(20)).await;
+    assert!((32 * 1024..=128 * 1024).contains(&read), "{read}");
+}
+
+#[tokio::test]
+async fn an_endless_upgrade_is_cut_at_the_orders_traffic_and_counted_as_it_goes() {
+    let rig = Rig::new(LONG, 64 * 1024).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let mut socket = upgrade_to(&rig, "/upgrade-endless").await;
+    read_head(&mut socket).await;
+    let read = read_until_cut(&mut socket, Duration::from_secs(20)).await;
+    assert!(read <= 128 * 1024, "{read}");
+    assert!(rig.gateway.relayed_bytes(ORDER) >= 64 * 1024);
+}
+
+#[tokio::test]
+async fn revoking_a_key_cuts_an_answer_already_streaming() {
+    let rig = Rig::new(Duration::from_millis(100), PLENTY).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let answer = rig
+        .to_order("/endless")
+        .header("X-Api-Key", RENTER_KEY)
+        .send()
+        .await
+        .unwrap();
+    rig.platform.revoked.lock().unwrap().insert(hash_of(RENTER_KEY));
+    read_answer_until_cut(answer, Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn revoking_a_key_cuts_an_upgrade_already_open() {
+    let rig = Rig::new(Duration::from_millis(100), PLENTY).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let mut socket = upgrade_to(&rig, "/upgrade-endless").await;
+    read_head(&mut socket).await;
+    rig.platform.revoked.lock().unwrap().insert(hash_of(RENTER_KEY));
+    read_until_cut(&mut socket, Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn an_open_stream_survives_a_platform_that_stops_answering_and_nothing_new_gets_through() {
+    let rig = Rig::new(Duration::from_millis(50), PLENTY).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let mut answer = rig
+        .to_order("/endless")
+        .header("X-Api-Key", RENTER_KEY)
+        .send()
+        .await
+        .unwrap();
+    *rig.platform.down.lock().unwrap() = true;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(answer.chunk().await.unwrap().is_some());
+    let new = rig
+        .to_order("/headers")
+        .header("X-Api-Key", RENTER_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(new.status(), 503);
+}
+
+#[tokio::test]
+async fn a_job_that_never_answers_is_told_in_words() {
+    let rig = Rig::with(LONG, PLENTY, |s| s.answer_bound = Duration::from_millis(200)).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let answer = rig
+        .to_order("/never")
+        .header("X-Api-Key", RENTER_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 504);
+    assert!(answer.text().await.unwrap().contains("logs"));
+}
+
+#[tokio::test]
+async fn an_order_holds_only_so_many_requests_at_once() {
+    let rig = Rig::with(LONG, PLENTY, |s| s.streams_per_order = 1).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let first = rig
+        .to_order("/endless")
+        .header("X-Api-Key", RENTER_KEY)
+        .send()
+        .await
+        .unwrap();
+    let second = rig
+        .to_order("/headers")
+        .header("X-Api-Key", RENTER_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second.status(), 429);
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let third = rig
+        .to_order("/headers")
+        .header("X-Api-Key", RENTER_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(third.status(), 200, "the slot comes back when a request ends");
+}
+
+#[tokio::test]
+async fn a_flood_of_keys_cannot_become_a_flood_of_questions() {
+    let rig = Rig::with(LONG, PLENTY, |s| s.platform_asks = 1).await;
+    *rig.platform.slow.lock().unwrap() = Some(Duration::from_millis(500));
+    let held = tokio::spawn(rig.to_order("/headers").header("X-Api-Key", OTHER_KEY).send());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let refused = rig
+        .to_order("/headers")
+        .header("X-Api-Key", OTHER_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 503);
+    assert_eq!(held.await.unwrap().unwrap().status(), 404);
+    assert_eq!(rig.platform.asked.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_connection_that_sends_no_request_is_closed() {
+    let rig = Rig::with(LONG, PLENTY, |s| s.header_bound = Duration::from_millis(200)).await;
+    let mut socket = TcpStream::connect(rig.address).await.unwrap();
+    read_until_cut(&mut socket, Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn a_refusal_does_not_keep_the_connection() {
+    let rig = Rig::new(LONG, PLENTY).await;
+    let answer = rig.to_order("/headers").send().await.unwrap();
+    assert_eq!(answer.headers().get(header::CONNECTION).unwrap(), "close");
+}
+
+#[tokio::test]
+async fn an_ended_orders_count_is_forgotten_only_when_nothing_is_carried() {
+    let rig = Rig::new(LONG, PLENTY).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let open = rig
+        .to_order("/endless")
+        .header("X-Api-Key", RENTER_KEY)
+        .send()
+        .await
+        .unwrap();
+    rig.gateway.forget_carried_before(Duration::ZERO);
+    assert_eq!(rig.gateway.orders_remembered(), 1, "still carrying");
+    drop(open);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    rig.gateway.forget_carried_before(Duration::from_secs(3600));
+    assert_eq!(rig.gateway.orders_remembered(), 1, "kept for as long as asked");
+    rig.gateway.forget_carried_before(Duration::ZERO);
+    assert_eq!(rig.gateway.orders_remembered(), 0);
 }
 
 #[tokio::test]

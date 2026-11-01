@@ -2,19 +2,23 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use tokio::sync::Semaphore;
+
 use crate::platform::{Platform, Route, Unanswered};
 
 const MOST_REMEMBERED: usize = 10_000;
 
 pub struct Routes {
     bound: Duration,
+    asks: Semaphore,
     remembered: Mutex<HashMap<(String, String), (Route, Instant)>>,
 }
 
 impl Routes {
-    pub fn new(bound: Duration) -> Self {
+    pub fn new(bound: Duration, asks: usize) -> Self {
         Self {
             bound,
+            asks: Semaphore::new(asks),
             remembered: Mutex::new(HashMap::new()),
         }
     }
@@ -31,7 +35,10 @@ impl Routes {
                 return Ok(Some(route.clone()));
             }
         }
-        let answer = platform.route(order, key_hash).await?;
+        let answer = {
+            let _ask = self.asks.try_acquire().map_err(|_| Unanswered)?;
+            platform.route(order, key_hash).await?
+        };
         let mut remembered = self.remembered.lock().unwrap();
         match &answer {
             Some(route) => {
@@ -48,5 +55,10 @@ impl Routes {
             }
         }
         Ok(answer)
+    }
+
+    pub async fn node_of(&self, platform: &dyn Platform, key_hash: &str) -> Result<Option<String>, Unanswered> {
+        let _ask = self.asks.try_acquire().map_err(|_| Unanswered)?;
+        platform.node_of(key_hash).await
     }
 }

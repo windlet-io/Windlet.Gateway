@@ -4,6 +4,9 @@ The gateway carries a renter's requests to the port of their running job, down a
 open. No port opens on a machine, it works behind NAT, and a renter never learns a machine's address. It is what makes a
 job on Windlet reachable while it runs (behavioralstate/spec#211).
 
+It is not deployed. The API does not serve its two queries yet and the node does not open a tunnel yet, which is that
+issue's next slice.
+
 How Windlet is built and shipped is [`Windlet.Api/SDLC.md`](https://github.com/Amarcode-Studios/Windlet.Api/blob/main/SDLC.md).
 What kind of component this is, and what it may do, is
 [`Windlet.Api/ARCHITECTURE.md`](https://github.com/Amarcode-Studios/Windlet.Api/blob/main/ARCHITECTURE.md).
@@ -14,29 +17,39 @@ What kind of component this is, and what it may do, is
 2. The gateway takes the order from the one label under its domain. Any other name is served nothing, and the platform is
    not asked.
 3. It asks the platform whether this key may reach this order and which node runs it (`get-gateway-route`), sending the
-   key's SHA-256 and never the key. A yes is remembered for `WINDLET_GATEWAY_KEY_BOUND_S`, so a revoked key or an ended order
-   stops within that time. A no is never remembered. An order that does not exist and one of another account read the same,
-   so a stranger learns nothing about which orders exist.
-4. It opens a stream on the node's tunnel and carries the request. Nothing that identifies the caller goes down it:
-   `Authorization`, `X-Api-Key`, `Forwarded`, `X-Forwarded-*` and `X-Real-IP` are removed, since a consumer host can read
-   whatever reaches their machine.
-5. The answer comes back as it is written, so tokens stream. A `Set-Cookie` that names a `Domain` is dropped: a job's cookies
-   stay on its own name. An upgrade (a notebook's WebSocket) is carried both ways as bytes.
+   key's SHA-256 and never the key. A yes is remembered for `WINDLET_GATEWAY_KEY_BOUND_S`, and a request already running is
+   asked about again as often, so a revoked key or an ended order is refused within that time, and what it has open is cut
+   within twice that. A no is never remembered. While the platform does not answer nothing new gets through, and what is
+   already open carries on, so a short outage of the API cuts nobody off. An order that does not exist and one of another
+   account read the same, so a stranger learns nothing about which orders exist.
+4. It opens a stream on the node's tunnel and carries the request. Nothing that identifies the caller goes down it: the key
+   headers and every header that carries a caller's address (`Forwarded`, `Via`, `X-Forwarded-*`, `X-Real-IP` and the like, as
+   `NEVER_PASSED` in `src/relay.rs` lists) are removed, since a consumer host can read whatever reaches their machine.
+5. The answer comes back as it is written, so tokens stream. A `Set-Cookie` that names a `Domain` and any `Clear-Site-Data`
+   are dropped, on an upgrade's head too. This does not stop a page's own script from setting a cookie for the parent domain:
+   what makes that harmless is that only the order's own account can open the page. An upgrade (a notebook's WebSocket) is
+   carried both ways as bytes.
 
 | Answer | Why |
 |---|---|
 | 401 | No key, told how to send one |
 | 404 | Nothing here that this key may reach |
-| 429 | The order has carried `WINDLET_GATEWAY_RELAY_GIB`, told to order again |
+| 429 | The order has carried `WINDLET_GATEWAY_RELAY_GIB`, or holds `WINDLET_GATEWAY_STREAMS_PER_ORDER` requests at once, in words |
 | 502 | The machine is not connected, or the job does not answer on its port, in words |
-| 503 | The platform did not answer. Nothing is let through |
+| 503 | The platform did not answer, or `WINDLET_GATEWAY_PLATFORM_ASKS` questions are already waiting on it. Nothing is let through |
+| 504 | The job had not begun to answer within `WINDLET_GATEWAY_ANSWER_S` |
+
+An answer or an upgrade that passes the order's traffic is cut there, not at its end. The count is the running gateway's own,
+so a restart starts every order's count again; it is kept for eight days after an order last carried anything, longer than an
+order can run.
 
 ## The tunnel, for the node
 
 - The node sends `GET /` to `tunnel.<domain>` with its key as `X-Api-Key`, `Connection: upgrade` and
   `Upgrade: windlet-tunnel`. The gateway asks the platform whose key it is (`get-gateway-node`) and answers `101`, or 401.
 - The connection then carries [yamux](https://github.com/hashicorp/yamux/blob/master/spec.md), the gateway as its client and
-  the node as its server. A node keeps one tunnel, and a new one replaces the old.
+  the node as its server. A node keeps one tunnel: a new one closes the old. The gateway asks again whose key it is every
+  `WINDLET_GATEWAY_KEY_BOUND_S`, and ends a tunnel whose key is no longer that node's.
 - Each stream the gateway opens starts with one line, the order's id and `\n`. Everything after it is the caller's HTTP/1.1,
   which the node copies to and from that order's port without reading it. A node refuses an order it is not running.
 - The node connects again by itself when a tunnel ends.
@@ -53,6 +66,11 @@ Settings come from the environment. It refuses to start without the ones it cann
 | `WINDLET_GATEWAY_LISTEN` | `0.0.0.0:8080` | Where it listens. TLS ends at the cluster's ingress in front of it |
 | `WINDLET_GATEWAY_KEY_BOUND_S` | `30` | How long a yes from the platform is remembered |
 | `WINDLET_GATEWAY_RELAY_GIB` | `100` | How much one order may carry, both directions counted |
+| `WINDLET_GATEWAY_HEADER_S` | `30` | How long a connection may take to send a request's head |
+| `WINDLET_GATEWAY_ANSWER_S` | `300` | How long a job may take to begin to answer |
+| `WINDLET_GATEWAY_CONNECTIONS` | `10000` | Connections open at once. Past it, the next waits to be accepted |
+| `WINDLET_GATEWAY_STREAMS_PER_ORDER` | `256` | Requests one order may carry at once, so one order cannot fill its node's tunnel |
+| `WINDLET_GATEWAY_PLATFORM_ASKS` | `64` | Questions waiting on the platform at once, so a flood of made-up keys does not reach the API |
 
 ## Run it
 

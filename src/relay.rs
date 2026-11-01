@@ -1,22 +1,27 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::future::Future;
+use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body::{Body, Frame};
-use http_body_util::combinators::BoxBody;
+use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::header::{self, HeaderMap, HeaderName, HeaderValue};
 use hyper::service::service_fn;
 use hyper::upgrade::OnUpgrade;
 use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
-use tokio::io::AsyncWriteExt;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::address::{addressed, Addressed};
 use crate::platform::{hash_of, Platform, Route};
@@ -25,38 +30,71 @@ use crate::settings::Settings;
 use crate::tunnels::Tunnels;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
-type Answer = Response<BoxBody<Bytes, Error>>;
+type Answer = Response<UnsyncBoxBody<Bytes, Error>>;
 
 const TUNNEL_PROTOCOL: &str = "windlet-tunnel";
 const API_KEY: &str = "x-api-key";
-const NEVER_PASSED: [&str; 13] = [
+const FORWARDING_PREFIX: &str = "x-forwarded-";
+const NEVER_PASSED: [&str; 14] = [
     API_KEY,
     "authorization",
     "proxy-authorization",
     "proxy-authenticate",
     "forwarded",
-    "x-forwarded-for",
-    "x-forwarded-host",
-    "x-forwarded-proto",
-    "x-forwarded-port",
+    "via",
     "x-real-ip",
+    "x-client-ip",
+    "x-cluster-client-ip",
+    "x-original-forwarded-for",
+    "true-client-ip",
+    "cf-connecting-ip",
     "keep-alive",
     "te",
-    "trailer",
 ];
+const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
+const SWEEP_EVERY: Duration = Duration::from_secs(3600);
+const CARRIED_KEPT: Duration = Duration::from_secs(8 * 24 * 3600);
+
+struct Carried {
+    bytes: AtomicU64,
+    streams: Arc<Semaphore>,
+    last: Mutex<Instant>,
+}
+
+struct Lease {
+    carried: Arc<Carried>,
+    limit: u64,
+    cut: CancellationToken,
+    _stream: OwnedSemaphorePermit,
+}
+
+impl Lease {
+    fn add(&self, bytes: u64) {
+        if self.carried.bytes.fetch_add(bytes, Ordering::Relaxed) + bytes >= self.limit {
+            self.cut.cancel();
+        }
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        *self.carried.last.lock().unwrap() = Instant::now();
+        self.cut.cancel();
+    }
+}
 
 pub struct Gateway {
     settings: Settings,
     platform: Arc<dyn Platform>,
     routes: Routes,
     tunnels: Tunnels,
-    relayed: Mutex<HashMap<String, Arc<AtomicU64>>>,
+    relayed: Mutex<HashMap<String, Arc<Carried>>>,
 }
 
 impl Gateway {
     pub fn new(settings: Settings, platform: Arc<dyn Platform>) -> Self {
         Self {
-            routes: Routes::new(settings.key_bound),
+            routes: Routes::new(settings.key_bound, settings.platform_asks),
             settings,
             platform,
             tunnels: Tunnels::default(),
@@ -65,17 +103,36 @@ impl Gateway {
     }
 
     pub async fn serve(self: Arc<Self>, listener: TcpListener) {
+        let connections = Arc::new(Semaphore::new(self.settings.connections));
+        let sweeper = Arc::downgrade(&self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(SWEEP_EVERY).await;
+                let Some(gateway) = sweeper.upgrade() else {
+                    return;
+                };
+                gateway.forget_carried_before(CARRIED_KEPT);
+            }
+        });
         loop {
+            let Ok(connection) = connections.clone().acquire_owned().await else {
+                return;
+            };
             let Ok((socket, _)) = listener.accept().await else {
+                tokio::time::sleep(ACCEPT_AGAIN).await;
                 continue;
             };
             let gateway = self.clone();
             tokio::spawn(async move {
+                let _connection = connection;
+                let header_bound = gateway.settings.header_bound;
                 let service = service_fn(move |request| {
                     let gateway = gateway.clone();
                     async move { Ok::<_, Infallible>(gateway.answer(request).await) }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
+                    .timer(TokioTimer::new())
+                    .header_read_timeout(header_bound)
                     .serve_connection(TokioIo::new(socket), service)
                     .with_upgrades()
                     .await;
@@ -88,7 +145,18 @@ impl Gateway {
             .lock()
             .unwrap()
             .get(order)
-            .map_or(0, |count| count.load(Ordering::Relaxed))
+            .map_or(0, |carried| carried.bytes.load(Ordering::Relaxed))
+    }
+
+    pub fn orders_remembered(&self) -> usize {
+        self.relayed.lock().unwrap().len()
+    }
+
+    pub fn forget_carried_before(&self, kept: Duration) {
+        self.relayed
+            .lock()
+            .unwrap()
+            .retain(|_, carried| Arc::strong_count(carried) > 1 || carried.last.lock().unwrap().elapsed() < kept);
     }
 
     async fn answer(self: Arc<Self>, request: Request<Incoming>) -> Answer {
@@ -119,7 +187,8 @@ impl Gateway {
                 "This address carries a node's tunnel and nothing else.",
             );
         }
-        let node = match self.platform.node_of(&hash_of(&key)).await {
+        let key_hash = hash_of(&key);
+        let node = match self.routes.node_of(self.platform.as_ref(), &key_hash).await {
             Ok(Some(node)) => node,
             Ok(None) => return said(StatusCode::UNAUTHORIZED, "This key is no node's."),
             Err(_) => {
@@ -133,7 +202,8 @@ impl Gateway {
         let gateway = self.clone();
         tokio::spawn(async move {
             if let Ok(upgraded) = upgrade.await {
-                gateway.tunnels.hold(&node, TokioIo::new(upgraded)).await;
+                let ended = gateway.clone().until_no_longer_the_nodes(key_hash, node.clone());
+                gateway.tunnels.hold(&node, TokioIo::new(upgraded), ended).await;
             }
         });
         let mut answer = Response::new(empty());
@@ -147,34 +217,63 @@ impl Gateway {
         answer
     }
 
+    async fn until_no_longer_the_nodes(self: Arc<Self>, key_hash: String, node: String) {
+        loop {
+            tokio::time::sleep(self.settings.key_bound).await;
+            match self.routes.node_of(self.platform.as_ref(), &key_hash).await {
+                Ok(Some(answered)) if answered == node => {}
+                Ok(_) => return,
+                Err(_) => {}
+            }
+        }
+    }
+
     async fn carry(self: Arc<Self>, order: &str, mut request: Request<Incoming>) -> Answer {
         let Some(key) = key_of(request.headers()) else {
             return no_key();
         };
-        let route = match self.routes.route(self.platform.as_ref(), order, &hash_of(&key)).await {
+        let key_hash = hash_of(&key);
+        let route = match self.routes.route(self.platform.as_ref(), order, &key_hash).await {
             Ok(Some(route)) => route,
             Ok(None) => {
                 return said(
                     StatusCode::NOT_FOUND,
-                    "No running job that this key may reach listens at this address. Check the order's endpoint with get-job.",
+                    "No running job that this key may reach listens at this address. Read the order's endpoint with get-orders.",
                 )
             }
             Err(_) => return said(StatusCode::SERVICE_UNAVAILABLE, "The platform did not answer. Try again."),
         };
-        let count = self.count_of(&route);
-        if count.load(Ordering::Relaxed) >= self.settings.relay_bytes_per_order {
+        let carried = self.carried_of(&route);
+        if carried.bytes.load(Ordering::Relaxed) >= self.settings.relay_bytes_per_order {
             return said(
                 StatusCode::TOO_MANY_REQUESTS,
                 "This order has carried all the traffic an order may. Order again to carry more.",
             );
         }
+        let Ok(stream_permit) = carried.streams.clone().try_acquire_owned() else {
+            return said(
+                StatusCode::TOO_MANY_REQUESTS,
+                "This order is carrying as many requests at once as an order may. Try again when one ends.",
+            );
+        };
         let Some(mut stream) = self.tunnels.stream_to(&route.node).await else {
             return said(
                 StatusCode::BAD_GATEWAY,
                 "The machine running this job is not connected to the gateway right now. Try again.",
             );
         };
-        if stream.write_all(format!("{}\n", route.order).as_bytes()).await.is_err() {
+        if stream
+            .write_all(
+                format!(
+                    "{}
+",
+                    route.order
+                )
+                .as_bytes(),
+            )
+            .await
+            .is_err()
+        {
             return unreachable_job();
         }
         let Ok((mut sender, connection)) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await else {
@@ -182,47 +281,101 @@ impl Gateway {
         };
         tokio::spawn(connection.with_upgrades());
 
+        let lease = Arc::new(Lease {
+            carried: carried.clone(),
+            limit: self.settings.relay_bytes_per_order,
+            cut: CancellationToken::new(),
+            _stream: stream_permit,
+        });
+        tokio::spawn(self.clone().cut_when_no_longer_allowed(
+            route.order.clone(),
+            key_hash,
+            carried,
+            lease.cut.clone(),
+        ));
+
         let from_caller: Option<OnUpgrade> = wants_upgrade(request.headers()).then(|| hyper::upgrade::on(&mut request));
         let (mut parts, body) = request.into_parts();
         cleaned_for_job(&mut parts.headers, from_caller.is_some());
-        let body = Counted {
-            inner: body,
-            count: count.clone(),
-        }
-        .boxed();
-        let Ok(mut answer) = sender.send_request(Request::from_parts(parts, body)).await else {
-            return unreachable_job();
+        let body = Counted::new(body, lease.clone()).boxed_unsync();
+        let sent = sender.send_request(Request::from_parts(parts, body));
+        let mut answer = match tokio::time::timeout(self.settings.answer_bound, sent).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) => return unreachable_job(),
+            Err(_) => {
+                return said(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "The job did not begin to answer in time. Read its logs.",
+                )
+            }
         };
 
         if answer.status() == StatusCode::SWITCHING_PROTOCOLS {
-            if let Some(from_caller) = from_caller {
-                let from_job = hyper::upgrade::on(&mut answer);
-                let count = count.clone();
-                tokio::spawn(async move {
-                    if let (Ok(caller), Ok(job)) = (from_caller.await, from_job.await) {
-                        let (mut caller, mut job) = (TokioIo::new(caller), TokioIo::new(job));
-                        if let Ok((up, down)) = tokio::io::copy_bidirectional(&mut caller, &mut job).await {
-                            count.fetch_add(up + down, Ordering::Relaxed);
-                        }
+            let Some(from_caller) = from_caller else {
+                return unreachable_job();
+            };
+            let from_job = hyper::upgrade::on(&mut answer);
+            tokio::spawn(async move {
+                if let (Ok(caller), Ok(job)) = (from_caller.await, from_job.await) {
+                    let cut = lease.cut.clone();
+                    let mut caller = CountedIo {
+                        inner: TokioIo::new(caller),
+                        lease,
+                    };
+                    let mut job = TokioIo::new(job);
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut caller, &mut job) => {}
+                        () = cut.cancelled() => {}
                     }
-                });
-            }
-            let (parts, _) = answer.into_parts();
+                }
+            });
+            let (mut parts, _) = answer.into_parts();
+            cleaned_for_caller(&mut parts.headers, true);
             return Response::from_parts(parts, empty());
         }
 
         let (mut parts, body) = answer.into_parts();
-        cleaned_for_caller(&mut parts.headers);
-        let body = Counted { inner: body, count }.boxed();
+        cleaned_for_caller(&mut parts.headers, false);
+        let body = Counted::new(body, lease).boxed_unsync();
         Response::from_parts(parts, body)
     }
 
-    fn count_of(&self, route: &Route) -> Arc<AtomicU64> {
+    async fn cut_when_no_longer_allowed(
+        self: Arc<Self>,
+        order: String,
+        key_hash: String,
+        carried: Arc<Carried>,
+        cut: CancellationToken,
+    ) {
+        loop {
+            tokio::select! {
+                () = cut.cancelled() => return,
+                () = tokio::time::sleep(self.settings.key_bound) => {}
+            }
+            let refused = matches!(
+                self.routes.route(self.platform.as_ref(), &order, &key_hash).await,
+                Ok(None)
+            );
+            if refused || carried.bytes.load(Ordering::Relaxed) >= self.settings.relay_bytes_per_order {
+                cut.cancel();
+                return;
+            }
+        }
+    }
+
+    fn carried_of(&self, route: &Route) -> Arc<Carried> {
+        let streams = self.settings.streams_per_order;
         self.relayed
             .lock()
             .unwrap()
             .entry(route.order.clone())
-            .or_default()
+            .or_insert_with(|| {
+                Arc::new(Carried {
+                    bytes: AtomicU64::new(0),
+                    streams: Arc::new(Semaphore::new(streams)),
+                    last: Mutex::new(Instant::now()),
+                })
+            })
             .clone()
     }
 }
@@ -259,6 +412,14 @@ fn cleaned_for_job(headers: &mut HeaderMap, upgrading: bool) {
     for name in NEVER_PASSED {
         headers.remove(name);
     }
+    let forwarding: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| name.as_str().starts_with(FORWARDING_PREFIX))
+        .cloned()
+        .collect();
+    for name in forwarding {
+        headers.remove(name);
+    }
     if upgrading {
         headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
     } else {
@@ -267,12 +428,18 @@ fn cleaned_for_job(headers: &mut HeaderMap, upgrading: bool) {
     }
 }
 
-fn cleaned_for_caller(headers: &mut HeaderMap) {
+fn cleaned_for_caller(headers: &mut HeaderMap, upgrading: bool) {
     for name in named_by_connection(headers) {
-        headers.remove(name);
+        if !(upgrading && name == header::UPGRADE) {
+            headers.remove(name);
+        }
     }
     headers.remove(header::CONNECTION);
+    if upgrading {
+        headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
+    }
     headers.remove("keep-alive");
+    headers.remove("clear-site-data");
     let cookies: Vec<HeaderValue> = headers
         .get_all(header::SET_COOKIE)
         .iter()
@@ -292,21 +459,24 @@ fn names_a_domain(cookie: &[u8]) -> bool {
         .any(|attribute| attribute.trim().to_ascii_lowercase().starts_with("domain"))
 }
 
-fn empty() -> BoxBody<Bytes, Error> {
-    Full::new(Bytes::new()).map_err(|never| match never {}).boxed()
+fn empty() -> UnsyncBoxBody<Bytes, Error> {
+    Full::new(Bytes::new()).map_err(|never| match never {}).boxed_unsync()
 }
 
 fn said(status: StatusCode, words: &'static str) -> Answer {
     let mut answer = Response::new(
         Full::new(Bytes::from_static(words.as_bytes()))
             .map_err(|never| match never {})
-            .boxed(),
+            .boxed_unsync(),
     );
     *answer.status_mut() = status;
     answer.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
+    answer
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
     answer
 }
 
@@ -330,7 +500,15 @@ fn unreachable_job() -> Answer {
 
 struct Counted<B> {
     inner: B,
-    count: Arc<AtomicU64>,
+    lease: Arc<Lease>,
+    cut: Pin<Box<WaitForCancellationFutureOwned>>,
+}
+
+impl<B> Counted<B> {
+    fn new(inner: B, lease: Arc<Lease>) -> Self {
+        let cut = Box::pin(lease.cut.clone().cancelled_owned());
+        Self { inner, lease, cut }
+    }
 }
 
 impl<B> Body for Counted<B>
@@ -342,11 +520,13 @@ where
     type Error = Error;
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Error>>> {
-        let polled = Pin::new(&mut self.inner).poll_frame(cx);
-        match polled {
+        if self.cut.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Some(Err("this order may carry no more".into())));
+        }
+        match Pin::new(&mut self.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
-                    self.count.fetch_add(data.len() as u64, Ordering::Relaxed);
+                    self.lease.add(data.len() as u64);
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
@@ -362,6 +542,38 @@ where
 
     fn size_hint(&self) -> http_body::SizeHint {
         self.inner.size_hint()
+    }
+}
+
+struct CountedIo<T> {
+    inner: T,
+    lease: Arc<Lease>,
+}
+
+impl<T: AsyncRead + Unpin> AsyncRead for CountedIo<T> {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let polled = Pin::new(&mut self.inner).poll_read(cx, buf);
+        self.lease.add((buf.filled().len() - before) as u64);
+        polled
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for CountedIo<T> {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let polled = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(written)) = polled {
+            self.lease.add(written as u64);
+        }
+        polled
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 

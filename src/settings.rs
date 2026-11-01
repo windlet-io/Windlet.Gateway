@@ -4,6 +4,11 @@ use std::time::Duration;
 const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
 const DEFAULT_KEY_BOUND_S: u64 = 30;
 const DEFAULT_RELAY_GIB: u64 = 100;
+const DEFAULT_HEADER_S: u64 = 30;
+const DEFAULT_ANSWER_S: u64 = 300;
+const DEFAULT_CONNECTIONS: u64 = 10_000;
+const DEFAULT_STREAMS_PER_ORDER: u64 = 256;
+const DEFAULT_PLATFORM_ASKS: u64 = 64;
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -12,6 +17,11 @@ pub struct Settings {
     pub platform_url: String,
     pub key_bound: Duration,
     pub relay_bytes_per_order: u64,
+    pub header_bound: Duration,
+    pub answer_bound: Duration,
+    pub connections: usize,
+    pub streams_per_order: usize,
+    pub platform_asks: usize,
 }
 
 impl Settings {
@@ -34,6 +44,11 @@ impl Settings {
             relay_bytes_per_order: number(&get, "WINDLET_GATEWAY_RELAY_GIB", DEFAULT_RELAY_GIB)?
                 .checked_mul(1 << 30)
                 .ok_or("WINDLET_GATEWAY_RELAY_GIB is too large to count in bytes")?,
+            header_bound: Duration::from_secs(number(&get, "WINDLET_GATEWAY_HEADER_S", DEFAULT_HEADER_S)?),
+            answer_bound: Duration::from_secs(number(&get, "WINDLET_GATEWAY_ANSWER_S", DEFAULT_ANSWER_S)?),
+            connections: number(&get, "WINDLET_GATEWAY_CONNECTIONS", DEFAULT_CONNECTIONS)? as usize,
+            streams_per_order: number(&get, "WINDLET_GATEWAY_STREAMS_PER_ORDER", DEFAULT_STREAMS_PER_ORDER)? as usize,
+            platform_asks: number(&get, "WINDLET_GATEWAY_PLATFORM_ASKS", DEFAULT_PLATFORM_ASKS)? as usize,
         })
     }
 }
