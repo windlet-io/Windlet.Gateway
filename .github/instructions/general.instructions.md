@@ -12,8 +12,10 @@ rules, and what its reviewer reads with it.
   consumes no queue. What it counts is telemetry.
 - It fails shut: a platform that does not answer lets nothing new through. A yes is remembered for a stated bound, a no is
   never remembered, and whatever is open is asked about again and cut when the answer is no.
-- Everything is bounded, with its setting named in the README: a request's head, a job's first answer, connections, requests
-  per order, traffic per order, and questions to the platform. A bound on traffic cuts what is open, not only what comes next.
+- Everything is bounded, with its setting named in the README: a request's head, a job's first answer, what is open and idle,
+  connections, requests per order, traffic per order, and questions to the platform. A key not yet known has its own questions,
+  so nobody without a key can hold up a known caller, a node or a check on what is open. A bound on traffic cuts what is open,
+  not only what comes next.
 - A key leaves the gateway only as its SHA-256. A renter's key, a node's key, a caller's address, a machine's address and
   what a request or an answer holds never reach a log.
 - Nothing that identifies the caller reaches a job: a consumer host can read what reaches their machine. A new header that

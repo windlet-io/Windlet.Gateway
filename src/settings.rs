@@ -1,11 +1,14 @@
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use tokio::sync::Semaphore;
+
 const DEFAULT_LISTEN: &str = "0.0.0.0:8080";
 const DEFAULT_KEY_BOUND_S: u64 = 30;
 const DEFAULT_RELAY_GIB: u64 = 100;
 const DEFAULT_HEADER_S: u64 = 30;
 const DEFAULT_ANSWER_S: u64 = 300;
+const DEFAULT_IDLE_S: u64 = 3600;
 const DEFAULT_CONNECTIONS: u64 = 10_000;
 const DEFAULT_STREAMS_PER_ORDER: u64 = 256;
 const DEFAULT_PLATFORM_ASKS: u64 = 64;
@@ -19,6 +22,7 @@ pub struct Settings {
     pub relay_bytes_per_order: u64,
     pub header_bound: Duration,
     pub answer_bound: Duration,
+    pub idle_bound: Duration,
     pub connections: usize,
     pub streams_per_order: usize,
     pub platform_asks: usize,
@@ -46,9 +50,10 @@ impl Settings {
                 .ok_or("WINDLET_GATEWAY_RELAY_GIB is too large to count in bytes")?,
             header_bound: Duration::from_secs(number(&get, "WINDLET_GATEWAY_HEADER_S", DEFAULT_HEADER_S)?),
             answer_bound: Duration::from_secs(number(&get, "WINDLET_GATEWAY_ANSWER_S", DEFAULT_ANSWER_S)?),
-            connections: number(&get, "WINDLET_GATEWAY_CONNECTIONS", DEFAULT_CONNECTIONS)? as usize,
-            streams_per_order: number(&get, "WINDLET_GATEWAY_STREAMS_PER_ORDER", DEFAULT_STREAMS_PER_ORDER)? as usize,
-            platform_asks: number(&get, "WINDLET_GATEWAY_PLATFORM_ASKS", DEFAULT_PLATFORM_ASKS)? as usize,
+            idle_bound: Duration::from_secs(number(&get, "WINDLET_GATEWAY_IDLE_S", DEFAULT_IDLE_S)?),
+            connections: places(&get, "WINDLET_GATEWAY_CONNECTIONS", DEFAULT_CONNECTIONS)?,
+            streams_per_order: places(&get, "WINDLET_GATEWAY_STREAMS_PER_ORDER", DEFAULT_STREAMS_PER_ORDER)?,
+            platform_asks: places(&get, "WINDLET_GATEWAY_PLATFORM_ASKS", DEFAULT_PLATFORM_ASKS)?,
         })
     }
 }
@@ -56,8 +61,18 @@ impl Settings {
 fn number(get: &impl Fn(&str) -> Option<String>, name: &str, default: u64) -> Result<u64, String> {
     match get(name) {
         None => Ok(default),
-        Some(v) => v.parse().map_err(|_| format!("{name}={v:?} is not a whole number")),
+        Some(v) => match v.parse() {
+            Ok(0) | Err(_) => Err(format!("{name}={v:?} is not a whole number of at least 1")),
+            Ok(n) => Ok(n),
+        },
     }
+}
+
+fn places(get: &impl Fn(&str) -> Option<String>, name: &str, default: u64) -> Result<usize, String> {
+    usize::try_from(number(get, name, default)?)
+        .ok()
+        .filter(|n| *n <= Semaphore::MAX_PERMITS)
+        .ok_or(format!("{name} is too large to count"))
 }
 
 #[cfg(test)]
@@ -92,5 +107,31 @@ mod tests {
         wrong.push(("WINDLET_GATEWAY_RELAY_GIB", "a lot"));
         let refused = Settings::from_env(with(&wrong)).unwrap_err();
         assert!(refused.contains("WINDLET_GATEWAY_RELAY_GIB"), "{refused}");
+    }
+
+    #[test]
+    fn a_value_that_would_stop_the_gateway_is_refused_by_its_name() {
+        let names = [
+            "WINDLET_GATEWAY_KEY_BOUND_S",
+            "WINDLET_GATEWAY_RELAY_GIB",
+            "WINDLET_GATEWAY_HEADER_S",
+            "WINDLET_GATEWAY_ANSWER_S",
+            "WINDLET_GATEWAY_IDLE_S",
+            "WINDLET_GATEWAY_CONNECTIONS",
+            "WINDLET_GATEWAY_STREAMS_PER_ORDER",
+            "WINDLET_GATEWAY_PLATFORM_ASKS",
+        ];
+        for name in names {
+            let mut wrong = NEEDED.to_vec();
+            wrong.push((name, "0"));
+            let refused = Settings::from_env(with(&wrong)).unwrap_err();
+            assert!(refused.contains(name), "{refused}");
+        }
+        for name in &names[5..] {
+            let mut wrong = NEEDED.to_vec();
+            wrong.push((name, "18446744073709551615"));
+            let refused = Settings::from_env(with(&wrong)).unwrap_err();
+            assert!(refused.contains(name), "{refused}");
+        }
     }
 }

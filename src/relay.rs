@@ -64,13 +64,15 @@ struct Carried {
 struct Lease {
     carried: Arc<Carried>,
     limit: u64,
+    moved: Arc<AtomicU64>,
     cut: CancellationToken,
     _stream: OwnedSemaphorePermit,
 }
 
 impl Lease {
     fn add(&self, bytes: u64) {
-        if self.carried.bytes.fetch_add(bytes, Ordering::Relaxed) + bytes >= self.limit {
+        self.moved.fetch_add(bytes, Ordering::Relaxed);
+        if self.carried.bytes.fetch_add(bytes, Ordering::Relaxed) + bytes > self.limit {
             self.cut.cancel();
         }
     }
@@ -88,6 +90,7 @@ pub struct Gateway {
     platform: Arc<dyn Platform>,
     routes: Routes,
     tunnels: Tunnels,
+    connections: Arc<Semaphore>,
     relayed: Mutex<HashMap<String, Arc<Carried>>>,
 }
 
@@ -95,6 +98,7 @@ impl Gateway {
     pub fn new(settings: Settings, platform: Arc<dyn Platform>) -> Self {
         Self {
             routes: Routes::new(settings.key_bound, settings.platform_asks),
+            connections: Arc::new(Semaphore::new(settings.connections)),
             settings,
             platform,
             tunnels: Tunnels::default(),
@@ -103,7 +107,6 @@ impl Gateway {
     }
 
     pub async fn serve(self: Arc<Self>, listener: TcpListener) {
-        let connections = Arc::new(Semaphore::new(self.settings.connections));
         let sweeper = Arc::downgrade(&self);
         tokio::spawn(async move {
             loop {
@@ -115,12 +118,12 @@ impl Gateway {
             }
         });
         loop {
-            let Ok(connection) = connections.clone().acquire_owned().await else {
-                return;
-            };
             let Ok((socket, _)) = listener.accept().await else {
                 tokio::time::sleep(ACCEPT_AGAIN).await;
                 continue;
+            };
+            let Ok(connection) = self.connections.clone().acquire_owned().await else {
+                return;
             };
             let gateway = self.clone();
             tokio::spawn(async move {
@@ -198,9 +201,13 @@ impl Gateway {
                 )
             }
         };
+        let Ok(seat) = self.connections.clone().try_acquire_owned() else {
+            return full();
+        };
         let upgrade = hyper::upgrade::on(&mut request);
         let gateway = self.clone();
         tokio::spawn(async move {
+            let _seat = seat;
             if let Ok(upgraded) = upgrade.await {
                 let ended = gateway.clone().until_no_longer_the_nodes(key_hash, node.clone());
                 gateway.tunnels.hold(&node, TokioIo::new(upgraded), ended).await;
@@ -256,24 +263,21 @@ impl Gateway {
                 "This order is carrying as many requests at once as an order may. Try again when one ends.",
             );
         };
+        let seat = if wants_upgrade(request.headers()) {
+            let Ok(seat) = self.connections.clone().try_acquire_owned() else {
+                return full();
+            };
+            Some(seat)
+        } else {
+            None
+        };
         let Some(mut stream) = self.tunnels.stream_to(&route.node).await else {
             return said(
                 StatusCode::BAD_GATEWAY,
                 "The machine running this job is not connected to the gateway right now. Try again.",
             );
         };
-        if stream
-            .write_all(
-                format!(
-                    "{}
-",
-                    route.order
-                )
-                .as_bytes(),
-            )
-            .await
-            .is_err()
-        {
+        if stream.write_all(format!("{}\n", route.order).as_bytes()).await.is_err() {
             return unreachable_job();
         }
         let Ok((mut sender, connection)) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await else {
@@ -284,6 +288,7 @@ impl Gateway {
         let lease = Arc::new(Lease {
             carried: carried.clone(),
             limit: self.settings.relay_bytes_per_order,
+            moved: Arc::new(AtomicU64::new(0)),
             cut: CancellationToken::new(),
             _stream: stream_permit,
         });
@@ -291,21 +296,38 @@ impl Gateway {
             route.order.clone(),
             key_hash,
             carried,
+            lease.moved.clone(),
             lease.cut.clone(),
         ));
 
         let from_caller: Option<OnUpgrade> = wants_upgrade(request.headers()).then(|| hyper::upgrade::on(&mut request));
         let (mut parts, body) = request.into_parts();
         cleaned_for_job(&mut parts.headers, from_caller.is_some());
-        let body = Counted::new(body, lease.clone()).boxed_unsync();
+        let request_ended = CancellationToken::new();
+        let body = Counted::new(body, lease.clone())
+            .telling(request_ended.clone())
+            .boxed_unsync();
         let sent = sender.send_request(Request::from_parts(parts, body));
-        let mut answer = match tokio::time::timeout(self.settings.answer_bound, sent).await {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(_)) => return unreachable_job(),
-            Err(_) => {
+        let answer_bound = self.settings.answer_bound;
+        let too_long = async move {
+            request_ended.cancelled().await;
+            tokio::time::sleep(answer_bound).await;
+        };
+        let mut answer = tokio::select! {
+            answered = sent => match answered {
+                Ok(answer) => answer,
+                Err(_) => return unreachable_job(),
+            },
+            () = too_long => {
                 return said(
                     StatusCode::GATEWAY_TIMEOUT,
                     "The job did not begin to answer in time. Read its logs.",
+                )
+            }
+            () = lease.cut.cancelled() => {
+                return said(
+                    StatusCode::BAD_GATEWAY,
+                    "This request was cut: its key may no longer reach this order, the order has carried all it may, or nothing moved for too long.",
                 )
             }
         };
@@ -316,6 +338,7 @@ impl Gateway {
             };
             let from_job = hyper::upgrade::on(&mut answer);
             tokio::spawn(async move {
+                let _seat = seat;
                 if let (Ok(caller), Ok(job)) = (from_caller.await, from_job.await) {
                     let cut = lease.cut.clone();
                     let mut caller = CountedIo {
@@ -345,18 +368,28 @@ impl Gateway {
         order: String,
         key_hash: String,
         carried: Arc<Carried>,
+        moved: Arc<AtomicU64>,
         cut: CancellationToken,
     ) {
+        let every = self.settings.key_bound.min(self.settings.idle_bound);
+        let mut seen = 0;
+        let mut still_since = Instant::now();
         loop {
             tokio::select! {
                 () = cut.cancelled() => return,
-                () = tokio::time::sleep(self.settings.key_bound) => {}
+                () = tokio::time::sleep(every) => {}
+            }
+            let now = moved.load(Ordering::Relaxed);
+            if now != seen {
+                seen = now;
+                still_since = Instant::now();
             }
             let refused = matches!(
                 self.routes.route(self.platform.as_ref(), &order, &key_hash).await,
                 Ok(None)
             );
-            if refused || carried.bytes.load(Ordering::Relaxed) >= self.settings.relay_bytes_per_order {
+            let past = carried.bytes.load(Ordering::Relaxed) > self.settings.relay_bytes_per_order;
+            if refused || past || still_since.elapsed() >= self.settings.idle_bound {
                 cut.cancel();
                 return;
             }
@@ -480,6 +513,13 @@ fn said(status: StatusCode, words: &'static str) -> Answer {
     answer
 }
 
+fn full() -> Answer {
+    said(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "The gateway is holding as many connections as it may. Try again.",
+    )
+}
+
 fn no_key() -> Answer {
     let mut answer = said(
         StatusCode::UNAUTHORIZED,
@@ -502,12 +542,34 @@ struct Counted<B> {
     inner: B,
     lease: Arc<Lease>,
     cut: Pin<Box<WaitForCancellationFutureOwned>>,
+    ended: Option<CancellationToken>,
 }
 
 impl<B> Counted<B> {
     fn new(inner: B, lease: Arc<Lease>) -> Self {
         let cut = Box::pin(lease.cut.clone().cancelled_owned());
-        Self { inner, lease, cut }
+        Self {
+            inner,
+            lease,
+            cut,
+            ended: None,
+        }
+    }
+
+    fn tell_ended(&self) {
+        if let Some(ended) = &self.ended {
+            ended.cancel();
+        }
+    }
+}
+
+impl<B: Body> Counted<B> {
+    fn telling(mut self, ended: CancellationToken) -> Self {
+        self.ended = Some(ended);
+        if self.inner.is_end_stream() {
+            self.tell_ended();
+        }
+        self
     }
 }
 
@@ -520,19 +582,26 @@ where
     type Error = Error;
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, Error>>> {
+        let polled = Pin::new(&mut self.inner).poll_frame(cx);
+        if let Poll::Ready(None) = polled {
+            self.tell_ended();
+            return Poll::Ready(None);
+        }
         if self.cut.as_mut().poll(cx).is_ready() {
             return Poll::Ready(Some(Err("this order may carry no more".into())));
         }
-        match Pin::new(&mut self.inner).poll_frame(cx) {
+        match polled {
             Poll::Ready(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
                     self.lease.add(data.len() as u64);
                 }
+                if self.inner.is_end_stream() {
+                    self.tell_ended();
+                }
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e.into()))),
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) | Poll::Pending => Poll::Pending,
         }
     }
 

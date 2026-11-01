@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::future::Future;
+use std::hash::Hash;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -7,19 +9,68 @@ use tokio::sync::Semaphore;
 use crate::platform::{Platform, Route, Unanswered};
 
 const MOST_REMEMBERED: usize = 10_000;
+const KNOWN_WAIT: Duration = Duration::from_secs(10);
+
+enum Recalled<V> {
+    Fresh(V),
+    Stale,
+    Unknown,
+}
+
+struct Remembered<K, V> {
+    bound: Duration,
+    answers: Mutex<HashMap<K, (V, Instant)>>,
+}
+
+impl<K: Eq + Hash, V: Clone> Remembered<K, V> {
+    fn new(bound: Duration) -> Self {
+        Self {
+            bound,
+            answers: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn recall(&self, asked: &K) -> Recalled<V> {
+        match self.answers.lock().unwrap().get(asked) {
+            Some((answer, at)) if at.elapsed() < self.bound => Recalled::Fresh(answer.clone()),
+            Some(_) => Recalled::Stale,
+            None => Recalled::Unknown,
+        }
+    }
+
+    fn learn(&self, asked: K, answer: &Option<V>) {
+        let mut answers = self.answers.lock().unwrap();
+        match answer {
+            Some(answer) => {
+                if answers.len() >= MOST_REMEMBERED {
+                    let bound = self.bound;
+                    answers.retain(|_, (_, at)| at.elapsed() < bound);
+                }
+                if answers.len() < MOST_REMEMBERED {
+                    answers.insert(asked, (answer.clone(), Instant::now()));
+                }
+            }
+            None => {
+                answers.remove(&asked);
+            }
+        }
+    }
+}
 
 pub struct Routes {
-    bound: Duration,
-    asks: Semaphore,
-    remembered: Mutex<HashMap<(String, String), (Route, Instant)>>,
+    strangers: Semaphore,
+    known: Semaphore,
+    routes: Remembered<(String, String), Route>,
+    nodes: Remembered<String, String>,
 }
 
 impl Routes {
     pub fn new(bound: Duration, asks: usize) -> Self {
         Self {
-            bound,
-            asks: Semaphore::new(asks),
-            remembered: Mutex::new(HashMap::new()),
+            strangers: Semaphore::new(asks),
+            known: Semaphore::new(asks),
+            routes: Remembered::new(bound),
+            nodes: Remembered::new(bound),
         }
     }
 
@@ -30,35 +81,36 @@ impl Routes {
         key_hash: &str,
     ) -> Result<Option<Route>, Unanswered> {
         let asked = (order.to_string(), key_hash.to_string());
-        if let Some((route, at)) = self.remembered.lock().unwrap().get(&asked) {
-            if at.elapsed() < self.bound {
-                return Ok(Some(route.clone()));
-            }
-        }
-        let answer = {
-            let _ask = self.asks.try_acquire().map_err(|_| Unanswered)?;
-            platform.route(order, key_hash).await?
-        };
-        let mut remembered = self.remembered.lock().unwrap();
-        match &answer {
-            Some(route) => {
-                if remembered.len() >= MOST_REMEMBERED {
-                    let bound = self.bound;
-                    remembered.retain(|_, (_, at)| at.elapsed() < bound);
-                }
-                if remembered.len() < MOST_REMEMBERED {
-                    remembered.insert(asked, (route.clone(), Instant::now()));
-                }
-            }
-            None => {
-                remembered.remove(&asked);
-            }
-        }
-        Ok(answer)
+        self.ask(&self.routes, asked, platform.route(order, key_hash)).await
     }
 
     pub async fn node_of(&self, platform: &dyn Platform, key_hash: &str) -> Result<Option<String>, Unanswered> {
-        let _ask = self.asks.try_acquire().map_err(|_| Unanswered)?;
-        platform.node_of(key_hash).await
+        self.ask(&self.nodes, key_hash.to_string(), platform.node_of(key_hash))
+            .await
+    }
+
+    async fn ask<K: Eq + Hash, V: Clone>(
+        &self,
+        remembered: &Remembered<K, V>,
+        asked: K,
+        question: impl Future<Output = Result<Option<V>, Unanswered>>,
+    ) -> Result<Option<V>, Unanswered> {
+        let _ask = match remembered.recall(&asked) {
+            Recalled::Fresh(answer) => return Ok(Some(answer)),
+            Recalled::Unknown => self.strangers.try_acquire().map_err(|_| Unanswered)?,
+            Recalled::Stale => {
+                let turn = tokio::time::timeout(KNOWN_WAIT, self.known.acquire())
+                    .await
+                    .map_err(|_| Unanswered)?
+                    .map_err(|_| Unanswered)?;
+                if let Recalled::Fresh(answer) = remembered.recall(&asked) {
+                    return Ok(Some(answer));
+                }
+                turn
+            }
+        };
+        let answer = question.await?;
+        remembered.learn(asked, &answer);
+        Ok(answer)
     }
 }

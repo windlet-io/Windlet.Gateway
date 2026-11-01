@@ -50,6 +50,10 @@ impl Platform for FakePlatform {
     }
 
     async fn node_of(&self, key_hash: &str) -> Result<Option<String>, Unanswered> {
+        let slow = *self.slow.lock().unwrap();
+        if let Some(slow) = slow {
+            tokio::time::sleep(slow).await;
+        }
         let may = key_hash == hash_of(NODE_KEY) && !self.revoked.lock().unwrap().contains(key_hash);
         Ok(may.then(|| NODE.to_string()))
     }
@@ -79,6 +83,7 @@ impl Rig {
             relay_bytes_per_order,
             header_bound: Duration::from_secs(30),
             answer_bound: Duration::from_secs(30),
+            idle_bound: Duration::from_secs(3600),
             connections: 1000,
             streams_per_order: 64,
             platform_asks: 64,
@@ -149,6 +154,14 @@ async fn endless() -> Response {
             chunk
         },
     );
+    axum::body::Body::from_stream(chunks).into_response()
+}
+
+async fn exactly_two_chunks() -> Response {
+    let chunks = futures::stream::iter([
+        Ok::<_, std::io::Error>(bytes::Bytes::from(vec![b'x'; 1024])),
+        Ok(bytes::Bytes::from(vec![b'x'; 1024])),
+    ]);
     axum::body::Body::from_stream(chunks).into_response()
 }
 
@@ -233,6 +246,11 @@ async fn job() -> SocketAddr {
         .route("/upgrade-unasked", get(upgrade_without_being_asked))
         .route("/endless", get(endless))
         .route("/never", get(never_answers))
+        .route("/two-chunks", get(exactly_two_chunks))
+        .route(
+            "/length",
+            any(|body: axum::body::Bytes| async move { body.len().to_string() }),
+        )
         .route("/big", get(|| async { "x".repeat(4096) }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -779,6 +797,220 @@ async fn an_ended_orders_count_is_forgotten_only_when_nothing_is_carried() {
     assert_eq!(rig.gateway.orders_remembered(), 1, "kept for as long as asked");
     rig.gateway.forget_carried_before(Duration::ZERO);
     assert_eq!(rig.gateway.orders_remembered(), 0);
+}
+
+async fn a_stranger_holding_the_strangers_questions(rig: &Rig) {
+    let waiting = rig.to_order("/headers").header("X-Api-Key", OTHER_KEY).send();
+    tokio::spawn(waiting);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+#[tokio::test]
+async fn a_flood_of_strangers_does_not_stop_a_caller_already_known() {
+    let rig = Rig::with(Duration::from_millis(50), PLENTY, |s| s.platform_asks = 1).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let first = rig
+        .to_order("/headers")
+        .header("X-Api-Key", RENTER_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    *rig.platform.slow.lock().unwrap() = Some(Duration::from_millis(400));
+    a_stranger_holding_the_strangers_questions(&rig).await;
+    let again = rig
+        .to_order("/headers")
+        .header("X-Api-Key", RENTER_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(again.status(), 200);
+}
+
+#[tokio::test]
+async fn a_flood_of_strangers_cannot_keep_a_revoked_keys_stream_open() {
+    let rig = Rig::with(Duration::from_millis(100), PLENTY, |s| s.platform_asks = 1).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let answer = rig
+        .to_order("/endless")
+        .header("X-Api-Key", RENTER_KEY)
+        .send()
+        .await
+        .unwrap();
+    *rig.platform.slow.lock().unwrap() = Some(Duration::from_millis(50));
+    let flood = {
+        let strangers = rig.to_order("/headers").header("X-Api-Key", OTHER_KEY);
+        tokio::spawn(async move {
+            loop {
+                let _ = strangers.try_clone().unwrap().send().await;
+            }
+        })
+    };
+    rig.platform.revoked.lock().unwrap().insert(hash_of(RENTER_KEY));
+    read_answer_until_cut(answer, Duration::from_secs(5)).await;
+    flood.abort();
+}
+
+#[tokio::test]
+async fn a_flood_of_strangers_does_not_stop_a_node_already_known_from_reconnecting() {
+    let rig = Rig::with(Duration::from_millis(100), PLENTY, |s| s.platform_asks = 1).await;
+    let address = job().await;
+    rig.node_holding_a_tunnel(address).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    *rig.platform.slow.lock().unwrap() = Some(Duration::from_millis(400));
+    a_stranger_holding_the_strangers_questions(&rig).await;
+    rig.node_holding_a_tunnel(address).await;
+}
+
+#[tokio::test]
+async fn many_requests_when_a_yes_runs_out_ask_the_platform_once() {
+    let rig = Rig::with(Duration::from_millis(300), PLENTY, |s| s.platform_asks = 1).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let first = rig
+        .to_order("/headers")
+        .header("X-Api-Key", RENTER_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.status(), 200);
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    *rig.platform.slow.lock().unwrap() = Some(Duration::from_millis(100));
+    let before = rig.platform.asked.lock().unwrap().len();
+    let answers =
+        futures::future::join_all((0..8).map(|_| rig.to_order("/headers").header("X-Api-Key", RENTER_KEY).send()))
+            .await;
+    for answer in answers {
+        assert_eq!(answer.unwrap().status(), 200);
+    }
+    assert_eq!(rig.platform.asked.lock().unwrap().len() - before, 1);
+}
+
+#[tokio::test]
+async fn a_slow_upload_is_not_a_job_that_does_not_answer() {
+    let rig = Rig::with(LONG, PLENTY, |s| s.answer_bound = Duration::from_millis(200)).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let mut socket = TcpStream::connect(rig.address).await.unwrap();
+    socket
+        .write_all(
+            format!(
+                "POST /length HTTP/1.1\r\nHost: {ORDER}.run.test\r\nX-Api-Key: {RENTER_KEY}\r\nContent-Length: 30\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        socket.write_all(&[b'x'; 10]).await.unwrap();
+    }
+    let head = read_head(&mut socket).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+}
+
+#[tokio::test]
+async fn revoking_a_key_ends_the_wait_for_a_job_that_has_not_answered() {
+    let rig = Rig::new(Duration::from_millis(100), PLENTY).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let waiting = rig.to_order("/never").header("X-Api-Key", RENTER_KEY).send();
+    let revoke = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        rig.platform.revoked.lock().unwrap().insert(hash_of(RENTER_KEY));
+    };
+    let (answer, ()) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(waiting, revoke) })
+        .await
+        .expect("the wait should have ended");
+    assert_eq!(answer.unwrap().status(), 502);
+}
+
+#[tokio::test]
+async fn an_answer_that_ends_exactly_at_the_orders_traffic_ends_cleanly() {
+    let rig = Rig::new(LONG, 2048).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let whole = rig
+        .to_order("/two-chunks")
+        .header("X-Api-Key", RENTER_KEY)
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(whole.len(), 2048);
+    let next = rig
+        .to_order("/headers")
+        .header("X-Api-Key", RENTER_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(next.status(), 429);
+}
+
+#[tokio::test]
+async fn an_upgrade_where_nothing_moves_is_cut() {
+    let rig = Rig::with(LONG, PLENTY, |s| s.idle_bound = Duration::from_millis(200)).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let mut socket = upgrade_to(&rig, "/upgrade").await;
+    read_head(&mut socket).await;
+    read_until_cut(&mut socket, Duration::from_secs(5)).await;
+}
+
+#[tokio::test]
+async fn an_answer_that_stops_moving_is_cut_and_one_that_moves_is_not() {
+    let rig = Rig::with(LONG, PLENTY, |s| s.idle_bound = Duration::from_millis(200)).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let stopped = rig
+        .to_order("/dribble")
+        .header("X-Api-Key", RENTER_KEY)
+        .send()
+        .await
+        .unwrap();
+    read_answer_until_cut(stopped, Duration::from_secs(3)).await;
+    let mut moving = rig
+        .to_order("/endless")
+        .header("X-Api-Key", RENTER_KEY)
+        .send()
+        .await
+        .unwrap();
+    let until = std::time::Instant::now() + Duration::from_millis(600);
+    while std::time::Instant::now() < until {
+        assert!(moving.chunk().await.unwrap().is_some());
+    }
+}
+
+#[tokio::test]
+async fn an_open_upgrade_counts_against_the_connections() {
+    let rig = Rig::with(LONG, PLENTY, |s| s.connections = 3).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let mut upgraded = upgrade_to(&rig, "/upgrade-endless").await;
+    read_head(&mut upgraded).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _idle = TcpStream::connect(rig.address).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut waiting = TcpStream::connect(rig.address).await.unwrap();
+    waiting
+        .write_all(
+            format!("GET /headers HTTP/1.1\r\nHost: {ORDER}.run.test\r\nX-Api-Key: {RENTER_KEY}\r\n\r\n").as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut byte = [0u8; 1];
+    let answered = tokio::time::timeout(Duration::from_millis(300), waiting.read_exact(&mut byte)).await;
+    assert!(answered.is_err(), "past the bound, the next waits to be accepted");
+    drop(upgraded);
+    let head = tokio::time::timeout(Duration::from_secs(5), read_head(&mut waiting))
+        .await
+        .expect("a place came free");
+    assert!(head.contains("200"), "{head}");
+}
+
+#[tokio::test]
+async fn an_upgrade_with_no_place_left_is_refused_in_words() {
+    let rig = Rig::with(LONG, PLENTY, |s| s.connections = 2).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut socket = upgrade_to(&rig, "/upgrade-endless").await;
+    let head = read_head(&mut socket).await;
+    assert!(head.starts_with("HTTP/1.1 503"), "{head}");
 }
 
 #[tokio::test]
