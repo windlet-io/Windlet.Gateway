@@ -4,12 +4,16 @@ The gateway carries a renter's requests to the port of their running job, down a
 open. No port opens on a machine, it works behind NAT, and a renter never learns a machine's address. It is what makes a
 job on Windlet reachable while it runs (behavioralstate/spec#211).
 
-It runs on the cluster, and nothing reaches it yet. The API does not serve its two queries yet, the node does not open a
-tunnel yet, and `run.synion.io` has no DNS or certificate yet, which is that issue's next slice.
+It runs on the cluster. The API serves its two queries, a node that offers an order a network holds a tunnel to it, and
+`run.synion.io` has no DNS or certificate yet, which that issue's slice 2 leaves to the owner.
 
 How Windlet is built and shipped is [`Windlet.Api/SDLC.md`](https://github.com/Amarcode-Studios/Windlet.Api/blob/main/SDLC.md).
 What kind of component this is, and what it may do, is
 [`Windlet.Api/ARCHITECTURE.md`](https://github.com/Amarcode-Studios/Windlet.Api/blob/main/ARCHITECTURE.md).
+
+What an order has carried, both directions counted, is a log line every five minutes for each order that moved
+(`an order's traffic`, with `order` and `bytes`): telemetry, never an event, so a price can be set from real figures. A
+restart starts each order's count again, in the line and in the limit alike.
 
 ## What happens to a request
 
@@ -35,7 +39,7 @@ What kind of component this is, and what it may do, is
 |---|---|
 | 401 | No key, told how to send one |
 | 404 | Nothing here that this key may reach |
-| 429 | The order has carried `WINDLET_GATEWAY_RELAY_GIB`, or holds `WINDLET_GATEWAY_STREAMS_PER_ORDER` requests at once, in words |
+| 429 | The order has carried what `get-gateway-route` says (`relay_gib`, the platform's `jobs.relay_gib_per_order`; `WINDLET_GATEWAY_RELAY_GIB` when it says none), or holds `WINDLET_GATEWAY_STREAMS_PER_ORDER` requests at once, in words |
 | 502 | The machine is not connected, the job does not answer on its port, or the request was cut, in words |
 | 503 | The platform did not answer, as many questions as may are already waiting on it, or an upgrade found no connection free. Nothing is let through |
 | 504 | The job had not begun to answer within `WINDLET_GATEWAY_ANSWER_S` of the whole request reaching it |
@@ -68,7 +72,7 @@ Settings come from the environment. It refuses to start without the ones it cann
 | `WINDLET_PLATFORM_KEY` | none | The platform's own credential, for the two queries above |
 | `WINDLET_GATEWAY_LISTEN` | `0.0.0.0:8080` | Where it listens. TLS ends at the cluster's ingress in front of it |
 | `WINDLET_GATEWAY_KEY_BOUND_S` | `30` | How long a yes from the platform is remembered |
-| `WINDLET_GATEWAY_RELAY_GIB` | `100` | How much one order may carry, both directions counted |
+| `WINDLET_GATEWAY_RELAY_GIB` | `100` | How much one order may carry, both directions counted, when the platform's route names no limit |
 | `WINDLET_GATEWAY_HEADER_S` | `30` | How long a connection may take to send a request's head |
 | `WINDLET_GATEWAY_ANSWER_S` | `300` | How long a job may take to begin to answer, from the whole request having reached it |
 | `WINDLET_GATEWAY_IDLE_S` | `3600` | How long an open answer or upgrade may move nothing before it is cut. Never shorter than `WINDLET_GATEWAY_ANSWER_S` |

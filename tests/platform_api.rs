@@ -23,7 +23,8 @@ async fn route(State(wire): State<Wire>, headers: HeaderMap, Query(args): Query<
     let order = args.get("order").cloned().unwrap_or_default();
     wire.seen.lock().unwrap().push((credential, args));
     match order.as_str() {
-        "known" => r#"{"order":"known","node":"node-1"}"#.into_response(),
+        "known" => r#"{"order":"known","node":"node-1","relay_gib":7}"#.into_response(),
+        "unbounded" => r#"{"order":"unbounded","node":"node-1"}"#.into_response(),
         "unknown" => StatusCode::NOT_FOUND.into_response(),
         "damaged" => "not json".into_response(),
         "moved" => Redirect::temporary("/elsewhere").into_response(),
@@ -60,12 +61,20 @@ async fn a_route_is_read_with_the_platforms_credential_and_the_keys_hash() {
         route,
         Some(Route {
             order: "known".to_string(),
-            node: "node-1".to_string()
+            node: "node-1".to_string(),
+            relay_gib: Some(7)
         })
     );
     let seen = wire.seen.lock().unwrap();
     assert_eq!(seen[0].0.as_deref(), Some(CREDENTIAL));
     assert_eq!(seen[0].1.get("key_hash").map(String::as_str), Some("the-hash"));
+}
+
+#[tokio::test]
+async fn a_route_that_names_no_limit_leaves_the_gateways_own() {
+    let (api, _) = api().await;
+    let route = api.route("unbounded", "the-hash").await.unwrap().unwrap();
+    assert_eq!(route.relay_gib, None);
 }
 
 #[tokio::test]

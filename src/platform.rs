@@ -6,6 +6,8 @@ use sha2::{Digest, Sha256};
 pub struct Route {
     pub order: String,
     pub node: String,
+    #[serde(default)]
+    pub relay_gib: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]

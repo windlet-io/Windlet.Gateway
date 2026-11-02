@@ -54,9 +54,11 @@ const NEVER_PASSED: [&str; 14] = [
 const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
 const SWEEP_EVERY: Duration = Duration::from_secs(3600);
 const CARRIED_KEPT: Duration = Duration::from_secs(8 * 24 * 3600);
+const TELL_EVERY: Duration = Duration::from_secs(300);
 
 struct Carried {
     bytes: AtomicU64,
+    told: AtomicU64,
     streams: Arc<Semaphore>,
     last: Mutex<Instant>,
 }
@@ -117,6 +119,18 @@ impl Gateway {
                 gateway.forget_carried_before(CARRIED_KEPT);
             }
         });
+        let teller = Arc::downgrade(&self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(TELL_EVERY).await;
+                let Some(gateway) = teller.upgrade() else {
+                    return;
+                };
+                for (order, bytes) in gateway.carried_since_told() {
+                    tracing::info!(order = %order, bytes, "an order's traffic");
+                }
+            }
+        });
         loop {
             let Ok((socket, _)) = listener.accept().await else {
                 tokio::time::sleep(ACCEPT_AGAIN).await;
@@ -149,6 +163,18 @@ impl Gateway {
             .unwrap()
             .get(order)
             .map_or(0, |carried| carried.bytes.load(Ordering::Relaxed))
+    }
+
+    pub fn carried_since_told(&self) -> Vec<(String, u64)> {
+        self.relayed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(order, carried)| {
+                let bytes = carried.bytes.load(Ordering::Relaxed);
+                (carried.told.swap(bytes, Ordering::Relaxed) != bytes).then(|| (order.clone(), bytes))
+            })
+            .collect()
     }
 
     pub fn orders_remembered(&self) -> usize {
@@ -255,7 +281,11 @@ impl Gateway {
             Err(_) => return said(StatusCode::SERVICE_UNAVAILABLE, "The platform did not answer. Try again."),
         };
         let carried = self.carried_of(&route);
-        if carried.bytes.load(Ordering::Relaxed) >= self.settings.relay_bytes_per_order {
+        let limit = route
+            .relay_gib
+            .and_then(|gib| gib.checked_mul(1 << 30))
+            .unwrap_or(self.settings.relay_bytes_per_order);
+        if carried.bytes.load(Ordering::Relaxed) >= limit {
             return said(
                 StatusCode::TOO_MANY_REQUESTS,
                 "This order has carried all the traffic an order may. Order again to carry more.",
@@ -291,7 +321,7 @@ impl Gateway {
 
         let lease = Arc::new(Lease {
             carried: carried.clone(),
-            limit: self.settings.relay_bytes_per_order,
+            limit,
             moved: Arc::new(AtomicU64::new(0)),
             cut: CancellationToken::new(),
             _stream: stream_permit,
@@ -300,6 +330,7 @@ impl Gateway {
             route.order.clone(),
             key_hash,
             carried,
+            limit,
             lease.moved.clone(),
             lease.cut.clone(),
         ));
@@ -372,6 +403,7 @@ impl Gateway {
         order: String,
         key_hash: String,
         carried: Arc<Carried>,
+        limit: u64,
         moved: Arc<AtomicU64>,
         cut: CancellationToken,
     ) {
@@ -394,7 +426,7 @@ impl Gateway {
                     .await,
                 Ok(None)
             );
-            let past = carried.bytes.load(Ordering::Relaxed) > self.settings.relay_bytes_per_order;
+            let past = carried.bytes.load(Ordering::Relaxed) > limit;
             if refused || past || still_since.elapsed() >= self.settings.idle_bound {
                 cut.cancel();
                 return;
@@ -411,6 +443,7 @@ impl Gateway {
             .or_insert_with(|| {
                 Arc::new(Carried {
                     bytes: AtomicU64::new(0),
+                    told: AtomicU64::new(0),
                     streams: Arc::new(Semaphore::new(streams)),
                     last: Mutex::new(Instant::now()),
                 })
@@ -661,6 +694,7 @@ mod tests {
         let lease = Lease {
             carried: Arc::new(Carried {
                 bytes: AtomicU64::new(0),
+                told: AtomicU64::new(0),
                 streams: streams.clone(),
                 last: Mutex::new(Instant::now()),
             }),

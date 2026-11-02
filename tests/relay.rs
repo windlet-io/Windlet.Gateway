@@ -30,6 +30,7 @@ struct FakePlatform {
     strangers_wait: Mutex<Option<Duration>>,
     revoked: Mutex<HashSet<String>>,
     asked: Mutex<Vec<String>>,
+    relay_gib: Mutex<Option<u64>>,
 }
 
 #[async_trait]
@@ -48,9 +49,11 @@ impl Platform for FakePlatform {
             return Err(Unanswered);
         }
         let may = key_hash == hash_of(RENTER_KEY) && order == ORDER && !self.revoked.lock().unwrap().contains(key_hash);
+        let relay_gib = *self.relay_gib.lock().unwrap();
         Ok(may.then(|| Route {
             order: order.to_string(),
             node: NODE.to_string(),
+            relay_gib,
         }))
     }
 
@@ -652,6 +655,26 @@ async fn an_endless_answer_is_cut_at_the_orders_traffic() {
         .unwrap();
     let read = read_answer_until_cut(answer, Duration::from_secs(20)).await;
     assert!((32 * 1024..=128 * 1024).contains(&read), "{read}");
+}
+
+#[tokio::test]
+async fn the_platforms_limit_holds_the_order_and_its_traffic_is_told_once_each_time_it_moves() {
+    let rig = Rig::new(LONG, 1).await;
+    *rig.platform.relay_gib.lock().unwrap() = Some(1);
+    rig.node_holding_a_tunnel(job().await).await;
+    let answer = rig
+        .to_order("/big")
+        .header("X-Api-Key", RENTER_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status().as_u16(), 200, "a GiB, not the gateway's own one byte");
+    assert_eq!(answer.bytes().await.unwrap().len(), 4096);
+    let told = rig.gateway.carried_since_told();
+    assert_eq!(told.len(), 1);
+    assert_eq!(told[0].0, ORDER);
+    assert!(told[0].1 > 0);
+    assert!(rig.gateway.carried_since_told().is_empty(), "nothing moved since");
 }
 
 #[tokio::test]
