@@ -12,8 +12,9 @@ What kind of component this is, and what it may do, is
 [`Windlet.Api/ARCHITECTURE.md`](https://github.com/Amarcode-Studios/Windlet.Api/blob/main/ARCHITECTURE.md).
 
 What an order has carried, both directions counted, is a log line every five minutes for each order that moved
-(`an order's traffic`, with `order` and `bytes`): telemetry, never an event, so a price can be set from real figures. A
-restart starts each order's count again, in the line and in the limit alike.
+(`an order's traffic`, with `order` and `bytes`): telemetry, never an event, so a price can be set from real figures. The
+line is told once more when the gateway is stopped. A restart starts each order's count again, in the line and in the limit
+alike. A change to the limit reaches what is open as a key's does, within twice `KEY_BOUND_S`.
 
 ## What happens to a request
 

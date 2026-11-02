@@ -30,9 +30,11 @@ async fn run() -> Result<(), String> {
     tracing::info!(listen = %settings.listen, domain = %settings.domain, "windlet-gateway is carrying orders");
     let gateway = Arc::new(Gateway::new(settings, Arc::new(platform)));
     tokio::select! {
-        () = gateway.serve(listener) => Ok(()),
-        () = stopped() => Ok(()),
+        () = gateway.clone().serve(listener) => {}
+        () = stopped() => {}
     }
+    gateway.tell_carried();
+    Ok(())
 }
 
 #[cfg(unix)]

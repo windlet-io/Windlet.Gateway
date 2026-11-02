@@ -65,7 +65,7 @@ struct Carried {
 
 struct Lease {
     carried: Arc<Carried>,
-    limit: u64,
+    limit: Arc<AtomicU64>,
     moved: Arc<AtomicU64>,
     cut: CancellationToken,
     _stream: OwnedSemaphorePermit,
@@ -74,7 +74,7 @@ struct Lease {
 impl Lease {
     fn add(&self, bytes: u64) {
         self.moved.fetch_add(bytes, Ordering::Relaxed);
-        if self.carried.bytes.fetch_add(bytes, Ordering::Relaxed) + bytes > self.limit {
+        if self.carried.bytes.fetch_add(bytes, Ordering::Relaxed) + bytes > self.limit.load(Ordering::Relaxed) {
             self.cut.cancel();
         }
     }
@@ -126,9 +126,7 @@ impl Gateway {
                 let Some(gateway) = teller.upgrade() else {
                     return;
                 };
-                for (order, bytes) in gateway.carried_since_told() {
-                    tracing::info!(order = %order, bytes, "an order's traffic");
-                }
+                gateway.tell_carried();
             }
         });
         loop {
@@ -163,6 +161,12 @@ impl Gateway {
             .unwrap()
             .get(order)
             .map_or(0, |carried| carried.bytes.load(Ordering::Relaxed))
+    }
+
+    pub fn tell_carried(&self) {
+        for (order, bytes) in self.carried_since_told() {
+            tracing::info!(order = %order, bytes, "an order's traffic");
+        }
     }
 
     pub fn carried_since_told(&self) -> Vec<(String, u64)> {
@@ -281,10 +285,7 @@ impl Gateway {
             Err(_) => return said(StatusCode::SERVICE_UNAVAILABLE, "The platform did not answer. Try again."),
         };
         let carried = self.carried_of(&route);
-        let limit = route
-            .relay_gib
-            .and_then(|gib| gib.checked_mul(1 << 30))
-            .unwrap_or(self.settings.relay_bytes_per_order);
+        let limit = self.limit_of(&route);
         if carried.bytes.load(Ordering::Relaxed) >= limit {
             return said(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -319,9 +320,10 @@ impl Gateway {
         };
         tokio::spawn(connection.with_upgrades());
 
+        let limit = Arc::new(AtomicU64::new(limit));
         let lease = Arc::new(Lease {
             carried: carried.clone(),
-            limit,
+            limit: limit.clone(),
             moved: Arc::new(AtomicU64::new(0)),
             cut: CancellationToken::new(),
             _stream: stream_permit,
@@ -403,7 +405,7 @@ impl Gateway {
         order: String,
         key_hash: String,
         carried: Arc<Carried>,
-        limit: u64,
+        limit: Arc<AtomicU64>,
         moved: Arc<AtomicU64>,
         cut: CancellationToken,
     ) {
@@ -420,18 +422,27 @@ impl Gateway {
                 seen = now;
                 still_since = Instant::now();
             }
-            let refused = matches!(
-                self.routes
-                    .route_of_what_is_open(self.platform.as_ref(), &order, &key_hash)
-                    .await,
-                Ok(None)
-            );
-            let past = carried.bytes.load(Ordering::Relaxed) > limit;
+            let asked = self
+                .routes
+                .route_of_what_is_open(self.platform.as_ref(), &order, &key_hash)
+                .await;
+            if let Ok(Some(route)) = &asked {
+                limit.store(self.limit_of(route), Ordering::Relaxed);
+            }
+            let refused = matches!(asked, Ok(None));
+            let past = carried.bytes.load(Ordering::Relaxed) > limit.load(Ordering::Relaxed);
             if refused || past || still_since.elapsed() >= self.settings.idle_bound {
                 cut.cancel();
                 return;
             }
         }
+    }
+
+    fn limit_of(&self, route: &Route) -> u64 {
+        route
+            .relay_gib
+            .and_then(|gib| gib.checked_mul(1 << 30))
+            .unwrap_or(self.settings.relay_bytes_per_order)
     }
 
     fn carried_of(&self, route: &Route) -> Arc<Carried> {
@@ -698,7 +709,7 @@ mod tests {
                 streams: streams.clone(),
                 last: Mutex::new(Instant::now()),
             }),
-            limit: 1,
+            limit: Arc::new(AtomicU64::new(1)),
             moved: Arc::new(AtomicU64::new(0)),
             cut: CancellationToken::new(),
             _stream: streams.acquire_owned().await.unwrap(),

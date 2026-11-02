@@ -689,6 +689,20 @@ async fn an_endless_upgrade_is_cut_at_the_orders_traffic_and_counted_as_it_goes(
 }
 
 #[tokio::test]
+async fn a_limit_the_platform_lowers_cuts_an_answer_already_streaming() {
+    let rig = Rig::new(Duration::from_millis(100), PLENTY).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let answer = rig
+        .to_order("/endless")
+        .header("X-Api-Key", RENTER_KEY)
+        .send()
+        .await
+        .unwrap();
+    *rig.platform.relay_gib.lock().unwrap() = Some(0);
+    read_answer_until_cut(answer, Duration::from_secs(10)).await;
+}
+
+#[tokio::test]
 async fn revoking_a_key_cuts_an_answer_already_streaming() {
     let rig = Rig::new(Duration::from_millis(100), PLENTY).await;
     rig.node_holding_a_tunnel(job().await).await;
