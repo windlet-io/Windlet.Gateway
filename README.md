@@ -4,8 +4,9 @@ The gateway carries a renter's requests to the port of their running job, down a
 open. No port opens on a machine, it works behind NAT, and a renter never learns a machine's address. It is what makes a
 job on Windlet reachable while it runs (behavioralstate/spec#211).
 
-It runs on the cluster. The API serves its two queries, a node that offers an order a network holds a tunnel to it, and
-`run.synion.io` has no DNS or certificate yet, which that issue's slice 2 leaves to the owner.
+It runs on the cluster at `*.run.synion.io`, and the API names it (`Gateway:Url`) and serves its two queries; a node that
+offers ports holds a tunnel to it. Its wildcard certificate is renewed by hand by DNS (behavioralstate/spec#271), as
+DotQuant.Iac's `upcloud/windlet/gateway/base/run-synion-tls-sealed-secret.yaml` says.
 
 How Windlet is built and shipped is [`Windlet.Api/SDLC.md`](https://github.com/Amarcode-Studios/Windlet.Api/blob/main/SDLC.md).
 What kind of component this is, and what it may do, is
