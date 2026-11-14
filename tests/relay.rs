@@ -333,7 +333,9 @@ async fn no_key_is_told_how_to_send_one() {
     rig.node_holding_a_tunnel(job().await).await;
     let answer = rig.to_order("/headers").send().await.unwrap();
     assert_eq!(answer.status(), 401);
-    assert!(answer.text().await.unwrap().contains("X-Api-Key"));
+    let said = answer.text().await.unwrap();
+    assert!(said.contains("X-Api-Key"));
+    assert!(said.contains("issue-order-token"));
 }
 
 #[tokio::test]
@@ -407,6 +409,18 @@ async fn an_order_token_never_reaches_the_job() {
         .unwrap();
     assert!(!seen.contains_key("authorization"), "{seen:?}");
     assert!(!format!("{seen:?}").contains(ORDER_TOKEN));
+}
+
+#[tokio::test]
+async fn a_refused_order_token_is_told_to_ask_for_a_new_one() {
+    let rig = Rig::new(LONG, PLENTY).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    rig.platform.revoked.lock().unwrap().insert(hash_of(ORDER_TOKEN));
+    let answer = rig.to_order("/headers").bearer_auth(ORDER_TOKEN).send().await.unwrap();
+    assert_eq!(answer.status(), 404);
+    let said = answer.text().await.unwrap();
+    assert!(said.contains("issue-order-token"));
+    assert!(!said.contains("this key"));
 }
 
 #[tokio::test]

@@ -45,7 +45,7 @@ alike. A change to the limit reaches what is open as a key's does, within twice 
 | Answer | Why |
 |---|---|
 | 401 | No key, told how to send one |
-| 404 | Nothing here that this key may reach |
+| 404 | Nothing here that this key or token may reach; a token is told to ask issue-order-token for a new one |
 | 429 | The order has carried what `get-gateway-route` says (`relay_gib`, the platform's `jobs.relay_gib_per_order`; `WINDLET_GATEWAY_RELAY_GIB` when it says none), or holds `WINDLET_GATEWAY_STREAMS_PER_ORDER` requests at once, in words |
 | 502 | The machine is not connected, the job does not answer on its port, or the request was cut, in words |
 | 503 | The platform did not answer, as many questions as may are already waiting on it, or an upgrade found no connection free. Nothing is let through |

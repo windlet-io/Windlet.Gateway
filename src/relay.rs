@@ -279,7 +279,10 @@ impl Gateway {
             Ok(None) => {
                 return said(
                     StatusCode::NOT_FOUND,
-                    "No running job that this key may reach listens at this address. Read the order's endpoint with get-orders.",
+                    match caller {
+                        Caller::Key(_) => "No running job that this key may reach listens at this address. Read the order's endpoint with get-orders.",
+                        Caller::Token(_) => "No running job that this token may reach listens at this address: it has expired, it is another order's, or the order has ended. Ask issue-order-token for a new one.",
+                    },
                 )
             }
             Err(_) => return said(StatusCode::SERVICE_UNAVAILABLE, "The platform did not answer. Try again."),
@@ -573,7 +576,7 @@ fn full() -> Answer {
 fn no_key() -> Answer {
     let mut answer = said(
         StatusCode::UNAUTHORIZED,
-        "Send the account's key, as X-Api-Key or as Authorization: Bearer.",
+        "Send the account's key, or a token from issue-order-token, as X-Api-Key or as Authorization: Bearer.",
     );
     answer
         .headers_mut()
