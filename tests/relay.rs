@@ -13,7 +13,7 @@ use futures::StreamExt;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_yamux::{Config, Session};
-use windlet_gateway::platform::{hash_of, Platform, Route, Unanswered};
+use windlet_gateway::platform::{hash_of, Caller, Platform, Route, Unanswered};
 use windlet_gateway::relay::Gateway;
 use windlet_gateway::settings::Settings;
 
@@ -22,6 +22,7 @@ const NODE: &str = "node-1";
 const RENTER_KEY: &str = "renter-key";
 const OTHER_KEY: &str = "other-key";
 const NODE_KEY: &str = "node-key";
+const ORDER_TOKEN: &str = "wot_eyJ0IjoiYSJ9.c2lnbmF0dXJl";
 
 #[derive(Default)]
 struct FakePlatform {
@@ -35,8 +36,13 @@ struct FakePlatform {
 
 #[async_trait]
 impl Platform for FakePlatform {
-    async fn route(&self, order: &str, key_hash: &str) -> Result<Option<Route>, Unanswered> {
-        self.asked.lock().unwrap().push(key_hash.to_string());
+    async fn route(&self, order: &str, caller: &Caller) -> Result<Option<Route>, Unanswered> {
+        let (heard, may_reach) = match caller {
+            Caller::Key(key_hash) => (key_hash.clone(), *key_hash == hash_of(RENTER_KEY)),
+            Caller::Token(token) => (token.clone(), token == ORDER_TOKEN),
+        };
+        let key_hash = caller.remembered_as();
+        self.asked.lock().unwrap().push(heard);
         let strangers_wait = *self.strangers_wait.lock().unwrap();
         if let Some(wait) = strangers_wait.filter(|_| key_hash != hash_of(RENTER_KEY)) {
             tokio::time::sleep(wait).await;
@@ -48,7 +54,7 @@ impl Platform for FakePlatform {
         if *self.down.lock().unwrap() {
             return Err(Unanswered);
         }
-        let may = key_hash == hash_of(RENTER_KEY) && order == ORDER && !self.revoked.lock().unwrap().contains(key_hash);
+        let may = may_reach && order == ORDER && !self.revoked.lock().unwrap().contains(&key_hash);
         let relay_gib = *self.relay_gib.lock().unwrap();
         Ok(may.then(|| Route {
             order: order.to_string(),
@@ -362,6 +368,71 @@ async fn the_platform_only_ever_hears_a_keys_hash() {
         .await
         .unwrap();
     assert_eq!(*rig.platform.asked.lock().unwrap(), vec![hash_of(RENTER_KEY)]);
+}
+
+#[tokio::test]
+async fn an_order_token_reaches_the_job_as_a_bearer_or_a_key_and_is_sent_whole() {
+    let rig = Rig::new(LONG, PLENTY).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let bearer = rig.to_order("/headers").bearer_auth(ORDER_TOKEN).send().await.unwrap();
+    assert_eq!(bearer.status(), 200);
+    let keyed = rig
+        .client
+        .get(format!("http://{}/headers", rig.address))
+        .header(header::HOST, format!("{ORDER}.run.test"))
+        .header("X-Api-Key", ORDER_TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(keyed.status(), 200);
+    assert_eq!(
+        *rig.platform.asked.lock().unwrap(),
+        vec![ORDER_TOKEN.to_string()],
+        "the second is remembered by the token's hash"
+    );
+}
+
+#[tokio::test]
+async fn an_order_token_never_reaches_the_job() {
+    let rig = Rig::new(LONG, PLENTY).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let seen: HashMap<String, String> = rig
+        .to_order("/headers")
+        .bearer_auth(ORDER_TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!seen.contains_key("authorization"), "{seen:?}");
+    assert!(!format!("{seen:?}").contains(ORDER_TOKEN));
+}
+
+#[tokio::test]
+async fn what_only_looks_like_an_order_token_is_hashed_as_a_key() {
+    let rig = Rig::new(LONG, PLENTY).await;
+    let near = "wot_no-dot";
+    let answer = rig.to_order("/headers").bearer_auth(near).send().await.unwrap();
+    assert_eq!(answer.status(), 404);
+    assert_eq!(*rig.platform.asked.lock().unwrap(), vec![hash_of(near)]);
+}
+
+#[tokio::test]
+async fn a_refused_order_token_stops_once_the_bound_has_passed_and_cuts_what_is_open() {
+    let rig = Rig::new(Duration::from_millis(200), PLENTY).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    let call = || rig.to_order("/headers").bearer_auth(ORDER_TOKEN).send();
+    assert_eq!(call().await.unwrap().status(), 200);
+    let mut open = rig.to_order("/endless").bearer_auth(ORDER_TOKEN).send().await.unwrap();
+    rig.platform.revoked.lock().unwrap().insert(hash_of(ORDER_TOKEN));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(call().await.unwrap().status(), 404);
+    let ended = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(Some(_)) = open.chunk().await {}
+    })
+    .await;
+    assert!(ended.is_ok(), "what is open is cut");
 }
 
 #[tokio::test]

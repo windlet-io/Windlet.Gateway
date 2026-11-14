@@ -13,9 +13,51 @@ pub struct Route {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Unanswered;
 
+#[derive(Clone, PartialEq, Eq)]
+pub enum Caller {
+    Key(String),
+    Token(String),
+}
+
+pub const ORDER_TOKEN_PREFIX: &str = "wot_";
+const ORDER_TOKEN_LONGEST: usize = 1024;
+
+impl Caller {
+    pub fn of(sent: &str) -> Self {
+        if is_order_token(sent) {
+            Caller::Token(sent.to_string())
+        } else {
+            Caller::Key(hash_of(sent))
+        }
+    }
+
+    pub fn remembered_as(&self) -> String {
+        match self {
+            Caller::Key(key_hash) => key_hash.clone(),
+            Caller::Token(token) => hash_of(token),
+        }
+    }
+}
+
+pub fn is_order_token(sent: &str) -> bool {
+    let Some(rest) = sent.strip_prefix(ORDER_TOKEN_PREFIX) else {
+        return false;
+    };
+    let plain = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    sent.len() <= ORDER_TOKEN_LONGEST
+        && rest
+            .split_once('.')
+            .is_some_and(|(payload, signature)| plain(payload) && plain(signature))
+}
+
 #[async_trait]
 pub trait Platform: Send + Sync + 'static {
-    async fn route(&self, order: &str, key_hash: &str) -> Result<Option<Route>, Unanswered>;
+    async fn route(&self, order: &str, caller: &Caller) -> Result<Option<Route>, Unanswered>;
     async fn node_of(&self, key_hash: &str) -> Result<Option<String>, Unanswered>;
 }
 
@@ -74,9 +116,12 @@ impl PlatformApi {
 
 #[async_trait]
 impl Platform for PlatformApi {
-    async fn route(&self, order: &str, key_hash: &str) -> Result<Option<Route>, Unanswered> {
-        self.read("get-gateway-route", &[("order", order), ("key_hash", key_hash)])
-            .await
+    async fn route(&self, order: &str, caller: &Caller) -> Result<Option<Route>, Unanswered> {
+        let asked = match caller {
+            Caller::Key(key_hash) => ("key_hash", key_hash.as_str()),
+            Caller::Token(token) => ("token", token.as_str()),
+        };
+        self.read("get-gateway-route", &[("order", order), asked]).await
     }
 
     async fn node_of(&self, key_hash: &str) -> Result<Option<String>, Unanswered> {
@@ -95,5 +140,37 @@ mod tests {
             hash_of("abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn an_order_token_is_sent_whole_and_anything_else_as_its_hash() {
+        let token = "wot_eyJ0IjoiYSJ9.c2lnbmF0dXJl";
+        assert!(Caller::of(token) == Caller::Token(token.to_string()));
+        assert!(Caller::of("abc") == Caller::Key(hash_of("abc")));
+    }
+
+    #[test]
+    fn only_the_shape_of_an_order_token_reads_as_one() {
+        for not_one in [
+            "wot_",
+            "wot_abc",
+            "wot_.abc",
+            "wot_abc.",
+            "wot_a.b.c",
+            "wot_a b.c",
+            "WOT_abc.def",
+            "xwot_abc.def",
+        ] {
+            assert!(Caller::of(not_one) == Caller::Key(hash_of(not_one)), "{not_one}");
+        }
+        let long = format!("wot_{}.b", "a".repeat(ORDER_TOKEN_LONGEST));
+        assert!(Caller::of(&long) == Caller::Key(hash_of(&long)));
+    }
+
+    #[test]
+    fn what_a_caller_is_remembered_by_is_the_hash_of_what_it_sent() {
+        let token = "wot_abc.def";
+        assert_eq!(Caller::of(token).remembered_as(), hash_of(token));
+        assert_eq!(Caller::of("key").remembered_as(), hash_of("key"));
     }
 }

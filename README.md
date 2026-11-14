@@ -19,11 +19,16 @@ alike. A change to the limit reaches what is open as a key's does, within twice 
 
 ## What happens to a request
 
-1. A renter calls `https://<order>.<domain>/...` with the account's key, as `X-Api-Key` or `Authorization: Bearer`.
+1. A renter calls `https://<order>.<domain>/...` with the account's key, as `X-Api-Key` or `Authorization: Bearer`, or with an
+   order token the API's `issue-order-token` gave for this order, sent the same way: a short-lived credential a server holds in
+   place of the account's key, which reaches that one order alone.
 2. The gateway takes the order from the one label under its domain. Any other name is served nothing, and the platform is
    not asked.
 3. It asks the platform whether this key may reach this order and which node runs it (`get-gateway-route`), sending the
-   key's SHA-256 and never the key. A yes is remembered for `WINDLET_GATEWAY_KEY_BOUND_S`, and a request already running is
+   key's SHA-256 and never the key. An order token, `wot_` then a payload and a signature joined by a dot, is the one thing sent
+   whole, as `token`, since the platform checks its signature; anything else is hashed as a key, a token never reads as a key,
+   nor a key as a token. A token's yes is remembered by the token's SHA-256 like a key's, and it is refused once it expires or
+   its order ends, so what it has open is cut within twice the bound after that. A yes is remembered for `WINDLET_GATEWAY_KEY_BOUND_S`, and a request already running is
    asked about again as often, so a revoked key or an ended order is refused within that time, and what it has open is cut
    within twice that. A no is never remembered. While the platform does not answer nothing new gets through, and what is
    already open carries on, so a short outage of the API cuts nobody off. A key the gateway has not seen waits on its own

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::Semaphore;
 
-use crate::platform::{Platform, Route, Unanswered};
+use crate::platform::{Caller, Platform, Route, Unanswered};
 
 const MOST_REMEMBERED: usize = 10_000;
 const KNOWN_WAIT: Duration = Duration::from_secs(10);
@@ -83,10 +83,10 @@ impl Routes {
         &self,
         platform: &dyn Platform,
         order: &str,
-        key_hash: &str,
+        caller: &Caller,
     ) -> Result<Option<Route>, Unanswered> {
-        let asked = (order.to_string(), key_hash.to_string());
-        self.ask(&self.routes, asked, Lane::ByMemory, platform.route(order, key_hash))
+        let asked = (order.to_string(), caller.remembered_as());
+        self.ask(&self.routes, asked, Lane::ByMemory, platform.route(order, caller))
             .await
     }
 
@@ -94,10 +94,10 @@ impl Routes {
         &self,
         platform: &dyn Platform,
         order: &str,
-        key_hash: &str,
+        caller: &Caller,
     ) -> Result<Option<Route>, Unanswered> {
-        let asked = (order.to_string(), key_hash.to_string());
-        self.ask(&self.routes, asked, Lane::Known, platform.route(order, key_hash))
+        let asked = (order.to_string(), caller.remembered_as());
+        self.ask(&self.routes, asked, Lane::Known, platform.route(order, caller))
             .await
     }
 

@@ -7,7 +7,7 @@ use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use axum::Router;
 use tokio::net::TcpListener;
-use windlet_gateway::platform::{Platform, PlatformApi, Route, Unanswered};
+use windlet_gateway::platform::{Caller, Platform, PlatformApi, Route, Unanswered};
 
 const CREDENTIAL: &str = "platform-credential";
 
@@ -56,7 +56,7 @@ async fn api() -> (PlatformApi, Wire) {
 #[tokio::test]
 async fn a_route_is_read_with_the_platforms_credential_and_the_keys_hash() {
     let (api, wire) = api().await;
-    let route = api.route("known", "the-hash").await.unwrap();
+    let route = api.route("known", &Caller::Key("the-hash".to_string())).await.unwrap();
     assert_eq!(
         route,
         Some(Route {
@@ -73,16 +73,24 @@ async fn a_route_is_read_with_the_platforms_credential_and_the_keys_hash() {
 #[tokio::test]
 async fn a_route_that_names_no_limit_leaves_the_gateways_own() {
     let (api, _) = api().await;
-    let route = api.route("unbounded", "the-hash").await.unwrap().unwrap();
+    let route = api
+        .route("unbounded", &Caller::Key("the-hash".to_string()))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(route.relay_gib, None);
 }
 
 #[tokio::test]
 async fn a_404_is_a_no_and_anything_else_unexpected_is_no_answer_at_all() {
     let (api, _) = api().await;
-    assert_eq!(api.route("unknown", "h").await, Ok(None));
+    assert_eq!(api.route("unknown", &Caller::Key("h".to_string())).await, Ok(None));
     for order in ["damaged", "moved", "forbidden", "broken"] {
-        assert_eq!(api.route(order, "h").await, Err(Unanswered), "{order}");
+        assert_eq!(
+            api.route(order, &Caller::Key("h".to_string())).await,
+            Err(Unanswered),
+            "{order}"
+        );
     }
 }
 
@@ -92,7 +100,7 @@ async fn a_platform_that_cannot_be_reached_is_no_answer_at_all() {
     let address = listener.local_addr().unwrap();
     drop(listener);
     let api = PlatformApi::new(&format!("http://{address}"), CREDENTIAL.to_string()).unwrap();
-    assert_eq!(api.route("known", "h").await, Err(Unanswered));
+    assert_eq!(api.route("known", &Caller::Key("h".to_string())).await, Err(Unanswered));
 }
 
 #[tokio::test]
@@ -100,4 +108,24 @@ async fn a_nodes_key_reads_its_node() {
     let (api, _) = api().await;
     assert_eq!(api.node_of("known").await, Ok(Some("node-1".to_string())));
     assert_eq!(api.node_of("unknown").await, Ok(None));
+}
+
+#[tokio::test]
+async fn an_order_token_is_sent_whole_as_token_and_never_as_a_hash() {
+    let (api, wire) = api().await;
+    let token = "wot_eyJ0IjoiYSJ9.c2lnbmF0dXJl";
+    let route = api.route("known", &Caller::Token(token.to_string())).await.unwrap();
+    assert_eq!(route.map(|r| r.node), Some("node-1".to_string()));
+    let seen = wire.seen.lock().unwrap();
+    assert_eq!(seen[0].0.as_deref(), Some(CREDENTIAL));
+    assert_eq!(seen[0].1.get("token").map(String::as_str), Some(token));
+    assert!(!seen[0].1.contains_key("key_hash"));
+}
+
+#[tokio::test]
+async fn a_key_is_sent_as_its_hash_and_never_as_a_token() {
+    let (api, wire) = api().await;
+    api.route("known", &Caller::Key("the-hash".to_string())).await.unwrap();
+    let seen = wire.seen.lock().unwrap();
+    assert!(!seen[0].1.contains_key("token"));
 }

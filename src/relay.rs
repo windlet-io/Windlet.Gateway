@@ -24,7 +24,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::address::{addressed, Addressed};
-use crate::platform::{hash_of, Platform, Route};
+use crate::platform::{hash_of, Caller, Platform, Route};
 use crate::routes::Routes;
 use crate::settings::Settings;
 use crate::tunnels::Tunnels;
@@ -273,8 +273,8 @@ impl Gateway {
         let Some(key) = key_of(request.headers()) else {
             return no_key();
         };
-        let key_hash = hash_of(&key);
-        let route = match self.routes.route(self.platform.as_ref(), order, &key_hash).await {
+        let caller = Caller::of(&key);
+        let route = match self.routes.route(self.platform.as_ref(), order, &caller).await {
             Ok(Some(route)) => route,
             Ok(None) => {
                 return said(
@@ -330,7 +330,7 @@ impl Gateway {
         });
         tokio::spawn(self.clone().cut_when_no_longer_allowed(
             route.order.clone(),
-            key_hash,
+            caller,
             carried,
             limit,
             lease.moved.clone(),
@@ -403,7 +403,7 @@ impl Gateway {
     async fn cut_when_no_longer_allowed(
         self: Arc<Self>,
         order: String,
-        key_hash: String,
+        caller: Caller,
         carried: Arc<Carried>,
         limit: Arc<AtomicU64>,
         moved: Arc<AtomicU64>,
@@ -424,7 +424,7 @@ impl Gateway {
             }
             let asked = self
                 .routes
-                .route_of_what_is_open(self.platform.as_ref(), &order, &key_hash)
+                .route_of_what_is_open(self.platform.as_ref(), &order, &caller)
                 .await;
             if let Ok(Some(route)) = &asked {
                 limit.store(self.limit_of(route), Ordering::Relaxed);

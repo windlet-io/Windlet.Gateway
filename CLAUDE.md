@@ -16,4 +16,6 @@ rule when a change moves the process. What the gateway is and how to run it is [
 - The gateway moves bytes and keeps them moving, and does nothing else: no aggregate, no command, no event, no read model.
 - No code comments of any kind, doc comments included. `cargo fmt` is run on the files a change authored; clippy's findings
   are fixed by hand.
-- A key is its hash. A renter's key, a node's key and a caller's address never reach a log, a job or a machine.
+- A key is its hash, with one exception: an order token (`wot_` and a signed payload, issued by the API for one order and
+  short-lived) is sent whole to `get-gateway-route`, since the API checks its signature and a hash cannot be checked. A renter's
+  key, an order token, a node's key and a caller's address never reach a log, a job or a machine.
