@@ -208,7 +208,7 @@ impl Gateway {
 
     async fn attach(self: Arc<Self>, mut request: Request<Incoming>) -> Answer {
         let Some(key) = key_of(request.headers()) else {
-            return no_key();
+            return no_key("Send the node's key, as X-Api-Key or as Authorization: Bearer.");
         };
         let wants_tunnel = request
             .headers()
@@ -271,7 +271,9 @@ impl Gateway {
 
     async fn carry(self: Arc<Self>, order: &str, mut request: Request<Incoming>) -> Answer {
         let Some(key) = key_of(request.headers()) else {
-            return no_key();
+            return no_key(
+                "Send the account's key, or a token from issue-order-token, as X-Api-Key or as Authorization: Bearer.",
+            );
         };
         let caller = Caller::of(&key);
         let route = match self.routes.route(self.platform.as_ref(), order, &caller).await {
@@ -281,7 +283,7 @@ impl Gateway {
                     StatusCode::NOT_FOUND,
                     match caller {
                         Caller::Key(_) => "No running job that this key may reach listens at this address. Read the order's endpoint with get-orders.",
-                        Caller::Token(_) => "No running job that this token may reach listens at this address: it has expired, it is another order's, or the order has ended. Ask issue-order-token for a new one.",
+                        Caller::Token(_) => "No running job that this token may reach listens at this address: the order has not started listening yet, or the token has expired, is another order's, or its order has ended. Wait for the order's endpoint in get-orders, then ask issue-order-token for a new one.",
                     },
                 )
             }
@@ -573,11 +575,8 @@ fn full() -> Answer {
     )
 }
 
-fn no_key() -> Answer {
-    let mut answer = said(
-        StatusCode::UNAUTHORIZED,
-        "Send the account's key, or a token from issue-order-token, as X-Api-Key or as Authorization: Bearer.",
-    );
+fn no_key(how: &'static str) -> Answer {
+    let mut answer = said(StatusCode::UNAUTHORIZED, how);
     answer
         .headers_mut()
         .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));

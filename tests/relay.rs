@@ -420,6 +420,7 @@ async fn a_refused_order_token_is_told_to_ask_for_a_new_one() {
     assert_eq!(answer.status(), 404);
     let said = answer.text().await.unwrap();
     assert!(said.contains("issue-order-token"));
+    assert!(said.contains("not started listening"));
     assert!(!said.contains("this key"));
 }
 
@@ -575,6 +576,24 @@ async fn a_tunnel_needs_a_nodes_key() {
         .await
         .unwrap();
     assert_eq!(answer.status(), 401);
+}
+
+#[tokio::test]
+async fn a_tunnel_with_no_key_is_told_to_send_the_nodes() {
+    let rig = Rig::new(LONG, PLENTY).await;
+    let answer = rig
+        .client
+        .get(format!("http://{}/", rig.address))
+        .header(header::HOST, "tunnel.run.test")
+        .header(header::CONNECTION, "upgrade")
+        .header(header::UPGRADE, "windlet-tunnel")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 401);
+    let said = answer.text().await.unwrap();
+    assert!(said.contains("node's key"));
+    assert!(!said.contains("issue-order-token"));
 }
 
 async fn read_head(socket: &mut TcpStream) -> String {
