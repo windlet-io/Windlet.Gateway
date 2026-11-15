@@ -37,22 +37,23 @@ impl<K: Eq + Hash, V: Clone> Remembered<K, V> {
 
     fn recall(&self, asked: &K) -> Recalled<V> {
         match self.answers.lock().unwrap().get(asked) {
-            Some((answer, at)) if at.elapsed() < self.bound => Recalled::Fresh(answer.clone()),
+            Some((answer, until)) if Instant::now() < *until => Recalled::Fresh(answer.clone()),
             Some(_) => Recalled::Stale,
             None => Recalled::Unknown,
         }
     }
 
-    fn learn(&self, asked: K, answer: &Option<V>) {
+    fn learn(&self, asked: K, answer: &Option<V>, lasts: impl Fn(&V) -> Option<Duration>) {
         let mut answers = self.answers.lock().unwrap();
         match answer {
             Some(answer) => {
+                let now = Instant::now();
+                let kept = lasts(answer).map_or(self.bound, |left| left.min(self.bound));
                 if answers.len() >= MOST_REMEMBERED {
-                    let bound = self.bound;
-                    answers.retain(|_, (_, at)| at.elapsed() < bound);
+                    answers.retain(|_, (_, until)| now < *until);
                 }
                 if answers.len() < MOST_REMEMBERED {
-                    answers.insert(asked, (answer.clone(), Instant::now()));
+                    answers.insert(asked, (answer.clone(), now + kept));
                 }
             }
             None => {
@@ -60,6 +61,10 @@ impl<K: Eq + Hash, V: Clone> Remembered<K, V> {
             }
         }
     }
+}
+
+fn token_lasts(route: &Route) -> Option<Duration> {
+    route.token_seconds_left.map(Duration::from_secs)
 }
 
 pub struct Routes {
@@ -86,8 +91,14 @@ impl Routes {
         caller: &Caller,
     ) -> Result<Option<Route>, Unanswered> {
         let asked = (order.to_string(), caller.remembered_as());
-        self.ask(&self.routes, asked, Lane::ByMemory, platform.route(order, caller))
-            .await
+        self.ask(
+            &self.routes,
+            asked,
+            Lane::ByMemory,
+            platform.route(order, caller),
+            token_lasts,
+        )
+        .await
     }
 
     pub async fn route_of_what_is_open(
@@ -97,8 +108,14 @@ impl Routes {
         caller: &Caller,
     ) -> Result<Option<Route>, Unanswered> {
         let asked = (order.to_string(), caller.remembered_as());
-        self.ask(&self.routes, asked, Lane::Known, platform.route(order, caller))
-            .await
+        self.ask(
+            &self.routes,
+            asked,
+            Lane::Known,
+            platform.route(order, caller),
+            token_lasts,
+        )
+        .await
     }
 
     pub async fn node_of(&self, platform: &dyn Platform, key_hash: &str) -> Result<Option<String>, Unanswered> {
@@ -107,6 +124,7 @@ impl Routes {
             key_hash.to_string(),
             Lane::ByMemory,
             platform.node_of(key_hash),
+            |_| None,
         )
         .await
     }
@@ -121,6 +139,7 @@ impl Routes {
             key_hash.to_string(),
             Lane::Known,
             platform.node_of(key_hash),
+            |_| None,
         )
         .await
     }
@@ -131,6 +150,7 @@ impl Routes {
         asked: K,
         lane: Lane,
         question: impl Future<Output = Result<Option<V>, Unanswered>>,
+        lasts: impl Fn(&V) -> Option<Duration>,
     ) -> Result<Option<V>, Unanswered> {
         let _ask = match (remembered.recall(&asked), lane) {
             (Recalled::Fresh(answer), _) => return Ok(Some(answer)),
@@ -147,7 +167,7 @@ impl Routes {
             }
         };
         let answer = question.await?;
-        remembered.learn(asked, &answer);
+        remembered.learn(asked, &answer, lasts);
         Ok(answer)
     }
 }

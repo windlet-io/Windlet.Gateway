@@ -17,7 +17,7 @@ rules, and what its reviewer reads with it.
   so nobody without a key can hold up a known caller, a node or a check on what is open. A bound on traffic cuts what is open,
   not only what comes next.
 - A key leaves the gateway only as its SHA-256. The one exception is an order token, `wot_` then a payload and a signature
-  joined by a dot (`platform::is_order_token`): it leaves whole, as `get-gateway-route`'s `token`, to the platform alone, which
+  joined by a dot (`platform::is_order_token`): it leaves whole, in `get-gateway-route`'s `X-Order-Token` header and never in an address, to the platform alone, which
   checks its signature; what is remembered of it is its SHA-256. A renter's key, an order token, a node's key, a caller's address,
   a machine's address and what a request or an answer holds never reach a log.
 - Nothing that identifies the caller reaches a job: a consumer host can read what reaches their machine. A new header that

@@ -8,6 +8,8 @@ pub struct Route {
     pub node: String,
     #[serde(default)]
     pub relay_gib: Option<u64>,
+    #[serde(default)]
+    pub token_seconds_left: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -20,6 +22,7 @@ pub enum Caller {
 }
 
 pub const ORDER_TOKEN_PREFIX: &str = "wot_";
+pub const ORDER_TOKEN_HEADER: &str = "X-Order-Token";
 const ORDER_TOKEN_LONGEST: usize = 1024;
 
 impl Caller {
@@ -97,15 +100,17 @@ impl PlatformApi {
         &self,
         query: &str,
         args: &[(&str, &str)],
+        order_token: Option<&str>,
     ) -> Result<Option<T>, Unanswered> {
-        let answer = self
+        let mut asked = self
             .client
             .get(format!("{}/{query}", self.surface))
             .header("X-Api-Key", &self.credential)
-            .query(args)
-            .send()
-            .await
-            .map_err(|_| Unanswered)?;
+            .query(args);
+        if let Some(token) = order_token {
+            asked = asked.header(ORDER_TOKEN_HEADER, token);
+        }
+        let answer = asked.send().await.map_err(|_| Unanswered)?;
         match answer.status().as_u16() {
             200 => answer.json().await.map(Some).map_err(|_| Unanswered),
             404 => Ok(None),
@@ -117,15 +122,24 @@ impl PlatformApi {
 #[async_trait]
 impl Platform for PlatformApi {
     async fn route(&self, order: &str, caller: &Caller) -> Result<Option<Route>, Unanswered> {
-        let asked = match caller {
-            Caller::Key(key_hash) => ("key_hash", key_hash.as_str()),
-            Caller::Token(token) => ("token", token.as_str()),
-        };
-        self.read("get-gateway-route", &[("order", order), asked]).await
+        match caller {
+            Caller::Key(key_hash) => {
+                self.read(
+                    "get-gateway-route",
+                    &[("order", order), ("key_hash", key_hash.as_str())],
+                    None,
+                )
+                .await
+            }
+            Caller::Token(token) => {
+                self.read("get-gateway-route", &[("order", order)], Some(token.as_str()))
+                    .await
+            }
+        }
     }
 
     async fn node_of(&self, key_hash: &str) -> Result<Option<String>, Unanswered> {
-        let answer: Option<NodeAnswer> = self.read("get-gateway-node", &[("key_hash", key_hash)]).await?;
+        let answer: Option<NodeAnswer> = self.read("get-gateway-node", &[("key_hash", key_hash)], None).await?;
         Ok(answer.map(|a| a.node))
     }
 }

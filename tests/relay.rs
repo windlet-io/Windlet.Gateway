@@ -32,6 +32,7 @@ struct FakePlatform {
     revoked: Mutex<HashSet<String>>,
     asked: Mutex<Vec<String>>,
     relay_gib: Mutex<Option<u64>>,
+    token_seconds_left: Mutex<Option<u64>>,
 }
 
 #[async_trait]
@@ -56,10 +57,15 @@ impl Platform for FakePlatform {
         }
         let may = may_reach && order == ORDER && !self.revoked.lock().unwrap().contains(&key_hash);
         let relay_gib = *self.relay_gib.lock().unwrap();
+        let token_seconds_left = match caller {
+            Caller::Token(_) => *self.token_seconds_left.lock().unwrap(),
+            Caller::Key(_) => None,
+        };
         Ok(may.then(|| Route {
             order: order.to_string(),
             node: NODE.to_string(),
             relay_gib,
+            token_seconds_left,
         }))
     }
 
@@ -448,6 +454,19 @@ async fn a_refused_order_token_stops_once_the_bound_has_passed_and_cuts_what_is_
     })
     .await;
     assert!(ended.is_ok(), "what is open is cut");
+}
+
+#[tokio::test]
+async fn an_order_token_is_remembered_no_longer_than_it_lasts_however_long_the_bound() {
+    let rig = Rig::new(LONG, PLENTY).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    *rig.platform.token_seconds_left.lock().unwrap() = Some(1);
+    let call = || rig.to_order("/headers").bearer_auth(ORDER_TOKEN).send();
+    assert_eq!(call().await.unwrap().status(), 200);
+    rig.platform.revoked.lock().unwrap().insert(hash_of(ORDER_TOKEN));
+    assert_eq!(call().await.unwrap().status(), 200, "remembered while it lasts");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(call().await.unwrap().status(), 404, "asked again once it has expired");
 }
 
 #[tokio::test]

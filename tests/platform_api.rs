@@ -11,7 +11,7 @@ use windlet_gateway::platform::{Caller, Platform, PlatformApi, Route, Unanswered
 
 const CREDENTIAL: &str = "platform-credential";
 
-type Seen = Vec<(Option<String>, HashMap<String, String>)>;
+type Seen = Vec<(Option<String>, HashMap<String, String>, Option<String>)>;
 
 #[derive(Clone, Default)]
 struct Wire {
@@ -21,8 +21,13 @@ struct Wire {
 async fn route(State(wire): State<Wire>, headers: HeaderMap, Query(args): Query<HashMap<String, String>>) -> Response {
     let credential = headers.get("x-api-key").map(|k| k.to_str().unwrap().to_string());
     let order = args.get("order").cloned().unwrap_or_default();
-    wire.seen.lock().unwrap().push((credential, args));
+    let order_token = headers.get("x-order-token").map(|t| t.to_str().unwrap().to_string());
+    let by_token = order_token.is_some();
+    wire.seen.lock().unwrap().push((credential, args, order_token));
     match order.as_str() {
+        "known" if by_token => {
+            r#"{"order":"known","node":"node-1","relay_gib":7,"token_seconds_left":42}"#.into_response()
+        }
         "known" => r#"{"order":"known","node":"node-1","relay_gib":7}"#.into_response(),
         "unbounded" => r#"{"order":"unbounded","node":"node-1"}"#.into_response(),
         "unknown" => StatusCode::NOT_FOUND.into_response(),
@@ -62,7 +67,8 @@ async fn a_route_is_read_with_the_platforms_credential_and_the_keys_hash() {
         Some(Route {
             order: "known".to_string(),
             node: "node-1".to_string(),
-            relay_gib: Some(7)
+            relay_gib: Some(7),
+            token_seconds_left: None
         })
     );
     let seen = wire.seen.lock().unwrap();
@@ -111,15 +117,21 @@ async fn a_nodes_key_reads_its_node() {
 }
 
 #[tokio::test]
-async fn an_order_token_is_sent_whole_as_token_and_never_as_a_hash() {
+async fn an_order_token_is_sent_whole_in_its_header_and_never_in_the_address_nor_as_a_hash() {
     let (api, wire) = api().await;
     let token = "wot_eyJ0IjoiYSJ9.c2lnbmF0dXJl";
-    let route = api.route("known", &Caller::Token(token.to_string())).await.unwrap();
-    assert_eq!(route.map(|r| r.node), Some("node-1".to_string()));
+    let route = api
+        .route("known", &Caller::Token(token.to_string()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(route.node, "node-1");
+    assert_eq!(route.token_seconds_left, Some(42));
     let seen = wire.seen.lock().unwrap();
     assert_eq!(seen[0].0.as_deref(), Some(CREDENTIAL));
-    assert_eq!(seen[0].1.get("token").map(String::as_str), Some(token));
-    assert!(!seen[0].1.contains_key("key_hash"));
+    assert_eq!(seen[0].2.as_deref(), Some(token));
+    assert_eq!(seen[0].1.keys().collect::<Vec<_>>(), vec!["order"]);
+    assert!(seen[0].1.values().all(|sent| !sent.contains("wot_")));
 }
 
 #[tokio::test]
@@ -128,4 +140,5 @@ async fn a_key_is_sent_as_its_hash_and_never_as_a_token() {
     api.route("known", &Caller::Key("the-hash".to_string())).await.unwrap();
     let seen = wire.seen.lock().unwrap();
     assert!(!seen[0].1.contains_key("token"));
+    assert_eq!(seen[0].2, None);
 }
