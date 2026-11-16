@@ -334,7 +334,7 @@ impl Gateway {
             _stream: stream_permit,
         });
         tokio::spawn(self.clone().cut_when_no_longer_allowed(
-            route.order.clone(),
+            route.clone(),
             caller,
             carried,
             limit,
@@ -407,7 +407,7 @@ impl Gateway {
 
     async fn cut_when_no_longer_allowed(
         self: Arc<Self>,
-        order: String,
+        opened: Route,
         caller: Caller,
         carried: Arc<Carried>,
         limit: Arc<AtomicU64>,
@@ -415,12 +415,17 @@ impl Gateway {
         cut: CancellationToken,
     ) {
         let every = self.settings.key_bound.min(self.settings.idle_bound);
+        let expiry_of = |left: Option<u64>| left.map(|s| Instant::now() + Duration::from_secs(s));
+        let mut expires = expiry_of(opened.token_seconds_left);
         let mut seen = 0;
         let mut still_since = Instant::now();
         loop {
+            let wait = expires.map_or(every, |at| {
+                every.min(at.saturating_duration_since(Instant::now()).max(Duration::from_secs(1)))
+            });
             tokio::select! {
                 () = cut.cancelled() => return,
-                () = tokio::time::sleep(every) => {}
+                () = tokio::time::sleep(wait) => {}
             }
             let now = moved.load(Ordering::Relaxed);
             if now != seen {
@@ -429,10 +434,11 @@ impl Gateway {
             }
             let asked = self
                 .routes
-                .route_of_what_is_open(self.platform.as_ref(), &order, &caller)
+                .route_of_what_is_open(self.platform.as_ref(), &opened.order, &caller)
                 .await;
             if let Ok(Some(route)) = &asked {
                 limit.store(self.limit_of(route), Ordering::Relaxed);
+                expires = expiry_of(route.token_seconds_left);
             }
             let refused = matches!(asked, Ok(None));
             let past = carried.bytes.load(Ordering::Relaxed) > limit.load(Ordering::Relaxed);

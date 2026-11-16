@@ -470,6 +470,20 @@ async fn an_order_token_is_remembered_no_longer_than_it_lasts_however_long_the_b
 }
 
 #[tokio::test]
+async fn what_an_order_token_opened_is_cut_once_the_token_has_expired_however_long_the_bound() {
+    let rig = Rig::new(LONG, PLENTY).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    *rig.platform.token_seconds_left.lock().unwrap() = Some(1);
+    let mut open = rig.to_order("/endless").bearer_auth(ORDER_TOKEN).send().await.unwrap();
+    rig.platform.revoked.lock().unwrap().insert(hash_of(ORDER_TOKEN));
+    let ended = tokio::time::timeout(Duration::from_secs(4), async {
+        while let Ok(Some(_)) = open.chunk().await {}
+    })
+    .await;
+    assert!(ended.is_ok(), "what is open is cut once the token has expired");
+}
+
+#[tokio::test]
 async fn a_revoked_key_stops_once_the_bound_has_passed() {
     let rig = Rig::new(Duration::from_millis(200), PLENTY).await;
     rig.node_holding_a_tunnel(job().await).await;
