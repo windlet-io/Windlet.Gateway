@@ -17,14 +17,14 @@ enum Lane {
 }
 
 enum Recalled<V> {
-    Fresh(V),
+    Fresh(V, Duration),
     Stale,
     Unknown,
 }
 
 struct Remembered<K, V> {
     bound: Duration,
-    answers: Mutex<HashMap<K, (V, Instant)>>,
+    answers: Mutex<HashMap<K, (V, Instant, Instant)>>,
 }
 
 impl<K: Eq + Hash, V: Clone> Remembered<K, V> {
@@ -37,7 +37,9 @@ impl<K: Eq + Hash, V: Clone> Remembered<K, V> {
 
     fn recall(&self, asked: &K) -> Recalled<V> {
         match self.answers.lock().unwrap().get(asked) {
-            Some((answer, until)) if Instant::now() < *until => Recalled::Fresh(answer.clone()),
+            Some((answer, until, learned)) if Instant::now() < *until => {
+                Recalled::Fresh(answer.clone(), learned.elapsed())
+            }
             Some(_) => Recalled::Stale,
             None => Recalled::Unknown,
         }
@@ -50,10 +52,10 @@ impl<K: Eq + Hash, V: Clone> Remembered<K, V> {
                 let now = Instant::now();
                 let kept = lasts(answer).map_or(self.bound, |left| left.min(self.bound));
                 if answers.len() >= MOST_REMEMBERED {
-                    answers.retain(|_, (_, until)| now < *until);
+                    answers.retain(|_, (_, until, _)| now < *until);
                 }
                 if answers.len() < MOST_REMEMBERED {
-                    answers.insert(asked, (answer.clone(), now + kept));
+                    answers.insert(asked, (answer.clone(), now + kept, now));
                 }
             }
             None => {
@@ -65,6 +67,16 @@ impl<K: Eq + Hash, V: Clone> Remembered<K, V> {
 
 fn token_lasts(route: &Route) -> Option<Duration> {
     route.token_seconds_left.map(Duration::from_secs)
+}
+
+fn token_aged(mut route: Route, age: Duration) -> Route {
+    let spent = age.as_secs() + u64::from(age.subsec_nanos() > 0);
+    route.token_seconds_left = route.token_seconds_left.map(|left| left.saturating_sub(spent));
+    route
+}
+
+fn as_learned<V>(answer: V, _: Duration) -> V {
+    answer
 }
 
 pub struct Routes {
@@ -97,6 +109,7 @@ impl Routes {
             Lane::ByMemory,
             platform.route(order, caller),
             token_lasts,
+            token_aged,
         )
         .await
     }
@@ -114,6 +127,7 @@ impl Routes {
             Lane::Known,
             platform.route(order, caller),
             token_lasts,
+            token_aged,
         )
         .await
     }
@@ -125,6 +139,7 @@ impl Routes {
             Lane::ByMemory,
             platform.node_of(key_hash),
             |_| None,
+            as_learned,
         )
         .await
     }
@@ -140,6 +155,7 @@ impl Routes {
             Lane::Known,
             platform.node_of(key_hash),
             |_| None,
+            as_learned,
         )
         .await
     }
@@ -151,17 +167,18 @@ impl Routes {
         lane: Lane,
         question: impl Future<Output = Result<Option<V>, Unanswered>>,
         lasts: impl Fn(&V) -> Option<Duration>,
+        aged: impl Fn(V, Duration) -> V,
     ) -> Result<Option<V>, Unanswered> {
         let _ask = match (remembered.recall(&asked), lane) {
-            (Recalled::Fresh(answer), _) => return Ok(Some(answer)),
+            (Recalled::Fresh(answer, age), _) => return Ok(Some(aged(answer, age))),
             (Recalled::Unknown, Lane::ByMemory) => self.strangers.try_acquire().map_err(|_| Unanswered)?,
             (Recalled::Unknown | Recalled::Stale, _) => {
                 let turn = tokio::time::timeout(KNOWN_WAIT, self.known.acquire())
                     .await
                     .map_err(|_| Unanswered)?
                     .map_err(|_| Unanswered)?;
-                if let Recalled::Fresh(answer) = remembered.recall(&asked) {
-                    return Ok(Some(answer));
+                if let Recalled::Fresh(answer, age) = remembered.recall(&asked) {
+                    return Ok(Some(aged(answer, age)));
                 }
                 turn
             }

@@ -415,7 +415,7 @@ impl Gateway {
         cut: CancellationToken,
     ) {
         let every = self.settings.key_bound.min(self.settings.idle_bound);
-        let expiry_of = |left: Option<u64>| left.map(|s| Instant::now() + Duration::from_secs(s));
+        let expiry_of = |left: Option<u64>| left.and_then(|s| Instant::now().checked_add(Duration::from_secs(s)));
         let mut expires = expiry_of(opened.token_seconds_left);
         let mut seen = 0;
         let mut still_since = Instant::now();
@@ -436,9 +436,13 @@ impl Gateway {
                 .routes
                 .route_of_what_is_open(self.platform.as_ref(), &opened.order, &caller)
                 .await;
-            if let Ok(Some(route)) = &asked {
-                limit.store(self.limit_of(route), Ordering::Relaxed);
-                expires = expiry_of(route.token_seconds_left);
+            match &asked {
+                Ok(Some(route)) => {
+                    limit.store(self.limit_of(route), Ordering::Relaxed);
+                    expires = expiry_of(route.token_seconds_left);
+                }
+                Err(_) => expires = None,
+                Ok(None) => {}
             }
             let refused = matches!(asked, Ok(None));
             let past = carried.bytes.load(Ordering::Relaxed) > limit.load(Ordering::Relaxed);

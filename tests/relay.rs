@@ -484,6 +484,43 @@ async fn what_an_order_token_opened_is_cut_once_the_token_has_expired_however_lo
 }
 
 #[tokio::test]
+async fn a_stream_opened_on_a_remembered_token_counts_its_seconds_from_when_the_platform_said_them() {
+    let rig = Rig::new(LONG, PLENTY).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    *rig.platform.token_seconds_left.lock().unwrap() = Some(2);
+    let call = || rig.to_order("/headers").bearer_auth(ORDER_TOKEN).send();
+    assert_eq!(call().await.unwrap().status(), 200);
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let mut open = rig.to_order("/endless").bearer_auth(ORDER_TOKEN).send().await.unwrap();
+    rig.platform.revoked.lock().unwrap().insert(hash_of(ORDER_TOKEN));
+    let ended = tokio::time::timeout(Duration::from_millis(1600), async {
+        while let Ok(Some(_)) = open.chunk().await {}
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "cut once the token said first has expired, not two seconds after the stream opened"
+    );
+}
+
+#[tokio::test]
+async fn a_platform_that_does_not_answer_past_a_tokens_expiry_is_asked_no_more_often_than_the_bound() {
+    let rig = Rig::new(Duration::from_secs(3), PLENTY).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    *rig.platform.token_seconds_left.lock().unwrap() = Some(1);
+    let mut open = rig.to_order("/endless").bearer_auth(ORDER_TOKEN).send().await.unwrap();
+    let before = rig.platform.asked.lock().unwrap().len();
+    *rig.platform.down.lock().unwrap() = true;
+    tokio::time::sleep(Duration::from_millis(2600)).await;
+    let asked = rig.platform.asked.lock().unwrap().len() - before;
+    assert_eq!(asked, 1, "asked at the expiry, then not again before the bound");
+    assert!(
+        open.chunk().await.unwrap().is_some(),
+        "what is open carries on while the platform does not answer"
+    );
+}
+
+#[tokio::test]
 async fn a_revoked_key_stops_once_the_bound_has_passed() {
     let rig = Rig::new(Duration::from_millis(200), PLENTY).await;
     rig.node_holding_a_tunnel(job().await).await;
