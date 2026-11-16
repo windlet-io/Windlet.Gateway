@@ -441,7 +441,7 @@ impl Gateway {
                     limit.store(self.limit_of(route), Ordering::Relaxed);
                     expires = expiry_of(route.token_seconds_left);
                 }
-                Err(_) => expires = None,
+                Err(_) => expires = expires.filter(|at| *at > Instant::now()),
                 Ok(None) => {}
             }
             let refused = matches!(asked, Ok(None));

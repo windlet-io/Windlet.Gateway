@@ -521,6 +521,26 @@ async fn a_platform_that_does_not_answer_past_a_tokens_expiry_is_asked_no_more_o
 }
 
 #[tokio::test]
+async fn a_platform_that_does_not_answer_before_a_tokens_expiry_leaves_the_expiry_to_be_asked_at() {
+    let rig = Rig::new(Duration::from_secs(2), PLENTY).await;
+    rig.node_holding_a_tunnel(job().await).await;
+    *rig.platform.token_seconds_left.lock().unwrap() = Some(3);
+    let mut open = rig.to_order("/endless").bearer_auth(ORDER_TOKEN).send().await.unwrap();
+    *rig.platform.down.lock().unwrap() = true;
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    *rig.platform.down.lock().unwrap() = false;
+    rig.platform.revoked.lock().unwrap().insert(hash_of(ORDER_TOKEN));
+    let ended = tokio::time::timeout(Duration::from_millis(1100), async {
+        while let Ok(Some(_)) = open.chunk().await {}
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "asked at the token's expiry, not a whole bound after the unanswered ask"
+    );
+}
+
+#[tokio::test]
 async fn a_revoked_key_stops_once_the_bound_has_passed() {
     let rig = Rig::new(Duration::from_millis(200), PLENTY).await;
     rig.node_holding_a_tunnel(job().await).await;
