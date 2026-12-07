@@ -10,7 +10,7 @@ by hand, validated by a DNS record (behavioralstate/spec#271), as DotQuant.Iac's
 
 How Windlet is built and shipped is [`Windlet.Api/SDLC.md`](https://git.dotquant.io/amarcode-studios/Windlet.Api/src/branch/main/SDLC.md).
 What kind of component this is, and what it may do, is
-[`Windlet.Api/ARCHITECTURE.md`](https://github.com/Amarcode-Studios/Windlet.Api/blob/main/ARCHITECTURE.md).
+[`Windlet.Api/ARCHITECTURE.md`](https://git.dotquant.io/amarcode-studios/Windlet.Api/src/branch/main/ARCHITECTURE.md).
 
 What an order has carried, both directions counted, is a log line every five minutes for each order that moved
 (`an order's traffic`, with `order` and `bytes`): telemetry, never an event, so a price can be set from real figures. The

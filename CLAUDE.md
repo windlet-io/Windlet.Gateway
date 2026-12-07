@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-How Windlet is built and shipped is [`Windlet.Api/SDLC.md`](https://github.com/Amarcode-Studios/Windlet.Api/blob/main/SDLC.md), the one lifecycle of the
+How Windlet is built and shipped is [`Windlet.Api/SDLC.md`](https://git.dotquant.io/amarcode-studios/Windlet.Api/src/branch/main/SDLC.md), the one lifecycle of the
 Windlet repositories, with the local testbed `Windlet.Api/TESTBED.md` and the kinds of component in
 `Windlet.Api/ARCHITECTURE.md`; this repository's own rules are
 [`.github/instructions/general.instructions.md`](.github/instructions/general.instructions.md). Read them before changing anything, and keep them the current
