@@ -2,7 +2,7 @@
 
 Windlet.Gateway carries a renter's requests to the port of their running job, down the outbound connection the job's node
 keeps open. How a change gets from a requirement to production is the workspace's lifecycle,
-[`Windlet.Api/SDLC.md`](https://github.com/Amarcode-Studios/Windlet.Api/blob/main/SDLC.md); these are this repository's own
+[`Windlet.Api/SDLC.md`](https://git.dotquant.io/amarcode-studios/Windlet.Api/src/branch/main/SDLC.md); these are this repository's own
 rules, and what its reviewer reads with it.
 
 ## Design rules

@@ -8,7 +8,7 @@ It runs on the cluster at `*.run.synion.io`, and the API names it (`Gateway:Url`
 `WINDLET_JOB_NETWORK` on holds a tunnel to it, and offers ports while it does. Its wildcard certificate is issued and renewed
 by hand, validated by a DNS record (behavioralstate/spec#271), as DotQuant.Iac's `upcloud/windlet/gateway/base/run-synion-tls-sealed-secret.yaml` says.
 
-How Windlet is built and shipped is [`Windlet.Api/SDLC.md`](https://github.com/Amarcode-Studios/Windlet.Api/blob/main/SDLC.md).
+How Windlet is built and shipped is [`Windlet.Api/SDLC.md`](https://git.dotquant.io/amarcode-studios/Windlet.Api/src/branch/main/SDLC.md).
 What kind of component this is, and what it may do, is
 [`Windlet.Api/ARCHITECTURE.md`](https://github.com/Amarcode-Studios/Windlet.Api/blob/main/ARCHITECTURE.md).
 

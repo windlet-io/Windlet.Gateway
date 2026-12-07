@@ -8,8 +8,8 @@ rule when a change moves the process. What the gateway is and how to run it is [
 
 - Every change is made on `main`, one commit per piece of work, the subject one plain sentence saying what changed and
   why, with no type prefix; the one prefix is `Review:` on a commit that answers the review. Commits end with
-  `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`. No branch, no pull request. Open work is an issue on the
-  Behavioralstate board (behavioralstate/spec, epic #55), never a plan file or a `TODO`.
+  `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`. No branch, no pull request. Open work is an issue in Windlet.Ui on git.dotquant.io (worked with
+  `python C:/code/deploy-local/forgejo_issue.py --repo Windlet.Ui`, Windlet.Api/SDLC.md section 1), never a plan file or a `TODO`.
 - Three gates before every push, in this order: `scripts/gate.sh` must end in `GATE GREEN`; the testbed's lanes; then the
   review, `/windlet-review`, every finding fixed on `main` with a test or set aside with its reason. The first push is on
   the owner's word.
