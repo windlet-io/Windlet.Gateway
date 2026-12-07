@@ -97,7 +97,8 @@ The tests run on a fake of the platform and a fake node and job on loopback, nev
 
 ## How it ships
 
-A push to `main` runs the gate, builds `ghcr.io/amarcode-studios/windlet-gateway:<sha>` from the [`Dockerfile`](Dockerfile), and
-opens the DotQuant.Iac pull request that moves `upcloud/windlet/gateway/base/deployment.yaml` to it.
-`Windlet.Api/testbed/deploy-prod.sh gateway` merges that and waits for the rollout. One replica, since a node's tunnel is held in
+A push to `main` runs the gate on git.dotquant.io. `C:/code/deploy-local/deploy-local.py` runs the workflow here: the gate, then
+`git.dotquant.io/amarcode-studios/windlet-gateway:<sha>` from the [`Dockerfile`](Dockerfile), then the DotQuant.Iac pull request
+that moves `upcloud/windlet/gateway/base/deployment.yaml` to it. `Windlet.Api/testbed/deploy-prod.sh gateway` runs it when that
+pull request is not there yet, merges it and waits for the rollout. One replica, since a node's tunnel is held in
 the memory of the gateway it reached.
