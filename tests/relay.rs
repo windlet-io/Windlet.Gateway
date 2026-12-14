@@ -676,7 +676,7 @@ async fn a_machine_with_no_tunnel_is_said_and_no_address_is() {
 }
 
 #[tokio::test]
-async fn a_tunnel_needs_a_nodes_key() {
+async fn a_tunnel_by_a_name_no_node_speaks_is_refused() {
     let rig = Rig::new(LONG, PLENTY).await;
     let answer = rig
         .client
@@ -689,10 +689,11 @@ async fn a_tunnel_needs_a_nodes_key() {
         .await
         .unwrap();
     assert_eq!(answer.status(), 426, "a name neither node speaks is no tunnel");
-    a_tunnel_is_refused_a_renters_key(rig).await;
 }
 
-async fn a_tunnel_is_refused_a_renters_key(rig: Rig) {
+#[tokio::test]
+async fn a_tunnel_needs_a_nodes_key() {
+    let rig = Rig::new(LONG, PLENTY).await;
     let answer = rig
         .client
         .get(format!("http://{}/", rig.address))
