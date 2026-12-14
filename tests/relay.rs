@@ -126,11 +126,15 @@ impl Rig {
     }
 
     async fn node_holding_a_tunnel(&self, job: SocketAddr) -> tokio::task::JoinHandle<()> {
+        self.node_holding_a_tunnel_named(job, "windlet-tunnel").await
+    }
+
+    async fn node_holding_a_tunnel_named(&self, job: SocketAddr, protocol: &str) -> tokio::task::JoinHandle<()> {
         let mut socket = TcpStream::connect(self.address).await.unwrap();
         socket
             .write_all(
                 format!(
-                    "GET / HTTP/1.1\r\nHost: tunnel.run.test\r\nX-Api-Key: {NODE_KEY}\r\nConnection: upgrade\r\nUpgrade: windlet-tunnel\r\n\r\n"
+                    "GET / HTTP/1.1\r\nHost: tunnel.run.test\r\nX-Api-Key: {NODE_KEY}\r\nConnection: upgrade\r\nUpgrade: {protocol}\r\n\r\n"
                 )
                 .as_bytes(),
             )
@@ -142,7 +146,12 @@ impl Rig {
             socket.read_exact(&mut byte).await.unwrap();
             seen.push(byte[0]);
         }
-        assert!(String::from_utf8_lossy(&seen).starts_with("HTTP/1.1 101"), "{seen:?}");
+        let head = String::from_utf8_lossy(&seen).to_lowercase();
+        assert!(head.starts_with("http/1.1 101"), "{head:?}");
+        assert!(
+            head.contains(&format!("upgrade: {protocol}\r\n")),
+            "answered with the protocol the node asked for: {head:?}"
+        );
         tokio::spawn(async move {
             let mut session = Session::new_server(socket, Config::default());
             while let Some(Ok(stream)) = session.next().await {
@@ -280,6 +289,20 @@ async fn job() -> SocketAddr {
 
 const LONG: Duration = Duration::from_secs(600);
 const PLENTY: u64 = 1 << 30;
+
+#[tokio::test]
+async fn a_best_peer_member_holds_a_tunnel_by_its_own_name_and_a_request_reaches_its_job() {
+    let rig = Rig::new(LONG, PLENTY).await;
+    rig.node_holding_a_tunnel_named(job().await, "best-peer-member-tunnel")
+        .await;
+    let answer = rig
+        .to_order("/headers")
+        .header("X-Api-Key", RENTER_KEY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 200);
+}
 
 #[tokio::test]
 async fn a_request_with_the_key_reaches_the_job_and_its_answer_comes_back() {
@@ -655,6 +678,21 @@ async fn a_machine_with_no_tunnel_is_said_and_no_address_is() {
 #[tokio::test]
 async fn a_tunnel_needs_a_nodes_key() {
     let rig = Rig::new(LONG, PLENTY).await;
+    let answer = rig
+        .client
+        .get(format!("http://{}/", rig.address))
+        .header(header::HOST, "tunnel.run.test")
+        .header("X-Api-Key", NODE_KEY)
+        .header(header::CONNECTION, "upgrade")
+        .header(header::UPGRADE, "some-other-tunnel")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 426, "a name neither node speaks is no tunnel");
+    a_tunnel_is_refused_a_renters_key(rig).await;
+}
+
+async fn a_tunnel_is_refused_a_renters_key(rig: Rig) {
     let answer = rig
         .client
         .get(format!("http://{}/", rig.address))

@@ -59,7 +59,7 @@ order can run.
 ## The tunnel, for the node
 
 - The node sends `GET /` to `tunnel.<domain>` with its key as `X-Api-Key`, `Connection: upgrade` and
-  `Upgrade: windlet-tunnel`. The gateway asks the platform whose key it is (`get-gateway-node`), remembering a yes for the same bound as a renter's,
+  `Upgrade: windlet-tunnel` (Windlet.Node) or `Upgrade: best-peer-member-tunnel` (best-peer member), answered with the same name. The gateway asks the platform whose key it is (`get-gateway-node`), remembering a yes for the same bound as a renter's,
   and answers `101`, or 401.
 - The connection then carries [yamux](https://github.com/hashicorp/yamux/blob/master/spec.md), the gateway as its client and
   the node as its server. A node keeps one tunnel: a new one closes the old. The gateway asks again whose key it is every

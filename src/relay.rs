@@ -32,7 +32,7 @@ use crate::tunnels::Tunnels;
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Answer = Response<UnsyncBoxBody<Bytes, Error>>;
 
-const TUNNEL_PROTOCOL: &str = "windlet-tunnel";
+const TUNNEL_PROTOCOLS: [&str; 2] = ["windlet-tunnel", "best-peer-member-tunnel"];
 const API_KEY: &str = "x-api-key";
 const FORWARDING_PREFIX: &str = "x-forwarded-";
 const NEVER_PASSED: [&str; 14] = [
@@ -210,16 +210,17 @@ impl Gateway {
         let Some(key) = key_of(request.headers()) else {
             return no_key("Send the node's key, as X-Api-Key or as Authorization: Bearer.");
         };
-        let wants_tunnel = request
-            .headers()
-            .get(header::UPGRADE)
-            .is_some_and(|u| u.as_bytes().eq_ignore_ascii_case(TUNNEL_PROTOCOL.as_bytes()));
-        if !wants_tunnel {
+        let protocol = request.headers().get(header::UPGRADE).and_then(|u| {
+            TUNNEL_PROTOCOLS
+                .into_iter()
+                .find(|p| u.as_bytes().eq_ignore_ascii_case(p.as_bytes()))
+        });
+        let Some(protocol) = protocol else {
             return said(
                 StatusCode::UPGRADE_REQUIRED,
                 "This address carries a node's tunnel and nothing else.",
             );
-        }
+        };
         let key_hash = hash_of(&key);
         let node = match self.routes.node_of(self.platform.as_ref(), &key_hash).await {
             Ok(Some(node)) => node,
@@ -250,7 +251,7 @@ impl Gateway {
             .insert(header::CONNECTION, HeaderValue::from_static("upgrade"));
         answer
             .headers_mut()
-            .insert(header::UPGRADE, HeaderValue::from_static(TUNNEL_PROTOCOL));
+            .insert(header::UPGRADE, HeaderValue::from_static(protocol));
         answer
     }
 
