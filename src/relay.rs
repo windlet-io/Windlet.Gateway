@@ -32,7 +32,7 @@ use crate::tunnels::Tunnels;
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type Answer = Response<UnsyncBoxBody<Bytes, Error>>;
 
-const TUNNEL_PROTOCOLS: [&str; 2] = ["windlet-tunnel", "best-peer-member-tunnel"];
+const TUNNEL_PROTOCOLS: [&str; 2] = ["windlet-tunnel", "windlet-node-member-tunnel"];
 const API_KEY: &str = "x-api-key";
 const FORWARDING_PREFIX: &str = "x-forwarded-";
 const NEVER_PASSED: [&str; 14] = [

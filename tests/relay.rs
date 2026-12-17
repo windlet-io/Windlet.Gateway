@@ -291,9 +291,9 @@ const LONG: Duration = Duration::from_secs(600);
 const PLENTY: u64 = 1 << 30;
 
 #[tokio::test]
-async fn a_best_peer_member_holds_a_tunnel_by_its_own_name_and_a_request_reaches_its_job() {
+async fn a_windlet_node_member_holds_a_tunnel_by_its_own_name_and_a_request_reaches_its_job() {
     let rig = Rig::new(LONG, PLENTY).await;
-    rig.node_holding_a_tunnel_named(job().await, "best-peer-member-tunnel")
+    rig.node_holding_a_tunnel_named(job().await, "windlet-node-member-tunnel")
         .await;
     let answer = rig
         .to_order("/headers")
